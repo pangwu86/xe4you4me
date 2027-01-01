@@ -215,6 +215,39 @@ def apply_r7_overlay(
         pop    {{r4, r5, fp, pc}}
     """, exif_film_va)
     buf.extend(exif_film_code)
+    buf.extend(bytes((-len(buf)) % 8))
+
+    # 1c2. EXIF FilmMode getter entry hook (IMG6 0x02167ebc `push {r4, r5, fp, lr}`).
+    #      Film Simulation Bracket frames carry the RAW custom film key 25..36 in ctx[0x5c4]
+    #      (0x02170120: ctx[0x5ac]==6 -> ctx[0x5c4]=ctx[0x614]; 0x0217012c copies the per-frame
+    #      bracket film key).  Stock 0x02167ef0 only dispatches keys 1..20 (jump table 0x2167f00)
+    #      and returns 0 for 25..36, so bracket shots got EXIF FilmMode 0 and no playback badge.
+    #      Single-shot custom films use ctx[0x5c4]=10 (donor NN) and are handled by 1c (hook at
+    #      0x02167ff8).  Here we map the bracket keys directly, BEFORE the stock prologue, and
+    #      fall through to the untouched stock body for every other key:
+    #         25 NN -> 0xA00, 26 RA -> 0xB00, 27..36 L1..L10 -> 0x901..0x90A
+    exif_film_bracket_va = SLOT_A_BASE + len(buf)
+    exif_film_bracket_code = asm(f"""
+        ldrb   r3, [r0, #0x5c4]
+        sub    ip, r3, #25
+        cmp    ip, #11
+        bhi    ef_stock
+        cmp    ip, #0
+        moveq  r0, #0xa00
+        bxeq   lr
+        cmp    ip, #1
+        movweq r0, #0xb00
+        bxeq   lr
+        movw   r0, #0x8ff
+        add    r0, r0, ip
+        bx     lr
+      ef_stock:
+        push   {{r4, r5, fp, lr}}
+        add    fp, sp, #0xc
+        ldrb   r3, [r0, #0x5b0]
+        b      0x02167ec8
+    """, exif_film_bracket_va)
+    buf.extend(exif_film_bracket_code)
     buf.extend(bytes((-len(buf)) % 64))
     assert SLOT_A_BASE + len(buf) <= r7.SLOT_A_STATIC_CEIL, hex(SLOT_A_BASE + len(buf))
     assert len(buf) <= r7.SLOT_A_MAX
@@ -1835,6 +1868,10 @@ def apply_r7_overlay(
     syms["exif_film_hook"] = exif_film_va
     syms["exif_film_veneer"] = exif_veneer
     hook6(0x02167FF8, exif_veneer, "hook_exif_filmmode", "mov r0, #0x500")
+    # Film Simulation Bracket frames carry the raw custom film key 25..36 in ctx[0x5c4]; hook the
+    # getter entry to report the same custom EXIF FilmMode codes as the single-shot slot path.
+    hook6(0x02167EBC, exif_film_bracket_va, "hook_exif_filmmode_bracket", "push {r4, r5, fp, lr}")
+    syms["exif_film_bracket_hook"] = exif_film_bracket_va
 
     # Safety assertions: preserve IMG5 stock 0x012ac220..0x012ac248 & M1B XPan 0x013d9e60..0x013d9efb
     assert img5[0x012A_C220 - B5 : 0x012A_C248 - B5] == orig_img5[0x012A_C220 - B5 : 0x012A_C248 - B5]
