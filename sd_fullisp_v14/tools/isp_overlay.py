@@ -580,11 +580,71 @@ def apply_r7_overlay(
         b     0x1fffdd4
     """, ctx_film_va)
     buf.extend(ctx_film_code)
+    buf.extend(bytes((-len(buf)) % 8))
+
+    # 1i. Playback INFO plain "WxH" formatter prefix (the path actually shown on the default
+    #     playback info bar).  0x03a918b0 builds "WxH" into buffer 0x0387ec50 from the image
+    #     dimensions at [[0x018d3a34]+0x40c/+0x40e]; 0x03a91904 is its single epilogue
+    #     (movw r0,#0xec50; movt r0,#0x387; sub sp,fp,#0x10; pop {r4,r5,r6,fp,pc}).
+    #     Hook 0x03a91904 (patched in 7b2 via a 4-byte IMG6 trampoline) to prepend the aspect
+    #     ratio from [[0x01a425d0]+0x70] using the same 8-byte stride table at pb_ratio_str,
+    #     producing "65:24 6240x2304" / "3:2 6240x4160" / ...; empty buffer stays empty.
+    pb_res_prefix_va = SLOT_A_BASE + len(buf)
+    pb_res_prefix_code = asm(f"""
+      pb_res_prefix:
+        movw   r4, #0xec50
+        movt   r4, #0x387
+        ldrb   r5, [r4]
+        cmp    r5, #0
+        beq    prp_ret
+        movw   r0, #0x25d0
+        movt   r0, #0x1a4
+        ldr    r0, [r0]
+        ldrb   r0, [r0, #0x70]
+        cmp    r0, #5
+        movhi  r0, #1
+        movw   r1, #{pb_ratio_str_va & 0xFFFF}
+        movt   r1, #{pb_ratio_str_va >> 16}
+        add    r1, r1, r0, lsl #3
+        mov    r2, #0
+      prp_plen:
+        ldrb   r0, [r1, r2]
+        cmp    r0, #0
+        addne  r2, r2, #1
+        bne    prp_plen
+        mov    r3, #0
+      prp_olen:
+        ldrb   r0, [r4, r3]
+        cmp    r0, #0
+        addne  r3, r3, #1
+        bne    prp_olen
+      prp_shift:
+        ldrb   r0, [r4, r3]
+        add    r5, r3, r2
+        strb   r0, [r4, r5]
+        subs   r3, r3, #1
+        bcs    prp_shift
+        mov    r3, #0
+      prp_copy:
+        cmp    r3, r2
+        bge    prp_ret
+        ldrb   r0, [r1, r3]
+        strb   r0, [r4, r3]
+        add    r3, r3, #1
+        b      prp_copy
+      prp_ret:
+        movw   r0, #0xec50
+        movt   r0, #0x387
+        sub    sp, fp, #0x10
+        pop    {{r4, r5, r6, fp, pc}}
+    """, pb_res_prefix_va)
+    buf.extend(pb_res_prefix_code)
     buf.extend(bytes((-len(buf)) % 64))
     assert SLOT_A_BASE + len(buf) <= r7.SLOT_A_STATIC_CEIL, hex(SLOT_A_BASE + len(buf))
     assert len(buf) <= r7.SLOT_A_MAX
     syms["pb_ratio_str"] = pb_ratio_str_va
     syms["pb_ratio_prefix"] = pb_ratio_prefix_va
+    syms["pb_res_prefix"] = pb_res_prefix_va
     syms["ctx_film"] = ctx_film_va
 
     # 0. Embed SD /LUTS/*.cube loader in verified zero-filled IMG7 .text cave [0x03dd_81f0, 0x03dd_8f80)
@@ -1281,17 +1341,30 @@ def apply_r7_overlay(
     #       27..36 -> class 6 (SD LUT)     with ID_OFF 3..12
     hook6(0x01FF_FDCC, ctx_film_va, "hook_ctx_film", "str fp,[sp,#-4]!")
 
-    # 7b2. Playback INFO resolution prefix trampoline (4 B in the IMG6 gap freed by moving
-    #      ctx_film to SLOT_A): IMG7 0x03aab260 (`mov r5, r1` in the resolution formatter) cannot
-    #      branch to SLOT_A directly (>32 MB), so route through IMG6.
+    # 7b2. Playback INFO resolution prefix trampolines (4 B each in the IMG6 gap freed by moving
+    #      ctx_film to SLOT_A): IMG7 cannot branch to SLOT_A directly (>32 MB), so route through
+    #      IMG6.
     ratio_tramp = stub6("pb_ratio_tramp", f"b {pb_ratio_prefix_va:#x}")
     syms["pb_ratio_tramp"] = ratio_tramp
+    res_tramp = stub6("pb_res_tramp", f"b {pb_res_prefix_va:#x}")
+    syms["pb_res_tramp"] = res_tramp
     pb7 = bytearray(patched[7])
     pb_off = 0x03AAB260 - B7
     assert bytes(pb7[pb_off : pb_off + 4]) == asm("mov r5, r1", 0x03AAB260)
     pb7[pb_off : pb_off + 4] = asm(f"b {ratio_tramp:#x}", 0x03AAB260)
+    res_off = 0x03A91904 - B7
+    assert bytes(pb7[res_off : res_off + 4]) == asm("movw r0, #0xec50", 0x03A91904)
+    pb7[res_off : res_off + 4] = asm(f"b {res_tramp:#x}", 0x03A91904)
+    # 1i: force the WxH info line for every aspect code (stock 0x03a919d0 only returns 1 for
+    # images wider than 16:9, so 3:2/16:9/1:1/4:3/5:4 never showed it).  Return 1 always; the
+    # formatter itself stays empty when there is no image / invalid state.
+    wide_off = 0x03A919D0 - B7
+    assert bytes(pb7[wide_off : wide_off + 8]) == asm("str fp, [sp, #-4]!\nadd fp, sp, #0", 0x03A919D0)
+    pb7[wide_off : wide_off + 8] = asm("mov r0, #1\nbx lr", 0x03A919D0)
     patched[7] = bytes(pb7)
     syms["hook_pb_ratio_prefix"] = 0x03AAB260
+    syms["hook_pb_res_prefix"] = 0x03A91904
+    syms["hook_pb_show_res"] = 0x03A919D0
 
     # 8. Context initializer & mode-aware producer
     initializer = stub6("initialize", f"""

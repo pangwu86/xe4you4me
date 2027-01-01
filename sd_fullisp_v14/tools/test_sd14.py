@@ -119,6 +119,8 @@ def verify_all_unicorn(
     uc.mem_map(0x01B2_7000, 0x0000_1000)  # aspect snapshot byte 0x01B2720C (Test 17c)
     uc.mem_map(0x0185_C000, 0x0000_3000)  # records flash image staging 0x0185C2D4.. (Test 17c)
     uc.mem_map(0x0184_C000, 0x0000_2000)  # base settings flash image 0x0184C2CC.. (Test 17c)
+    uc.mem_map(0x01A4_2000, 0x0000_1000)  # playback state ptr 0x01A425D0 (Test 17d)
+    uc.mem_map(0x0387_E000, 0x0000_1000)  # playback WxH text buffer 0x0387EC50 (Test 17d)
     uc.mem_write(r7.PLAYBACK_STATE_VA, struct.pack("<H", 0x02DF))  # Still mode
     uc.mem_map(0x01B1_0000, 0x0000_5000)  # RAW_DEV_STATE_VA (0x01b1394c)
     uc.mem_map(B1, (len(origs[1]) + 4095) & ~4095); uc.mem_write(B1, origs[1])
@@ -1117,6 +1119,51 @@ def verify_all_unicorn(
     assert uc.mem_read(0x01AF_9C08 + 0x2C0, 1) == b"\x04"
     assert uc.mem_read(IMG + 0x3C4, 1) == b"\x02"
     print("  [PASS] Test 17c: aspect 0/4/5 kept at runtime; flash images (records staging + 0x184C2CC base image +0x3C4) clamped to 2")
+
+    # Test 17d: Playback INFO ratio + pixel-size line (r18): stock 0x03a919d0 only let the
+    #     plain "WxH" widget appear for images wider than 16:9 (XPan), and 0x03a918b0 built
+    #     only "WxH".  Now 0x03a919d0 returns 1 for every image, 0x03a91904 is hooked to
+    #     pb_res_prefix which prepends "<ratio> " from the playback aspect state into the
+    #     0x0387EC50 buffer -> "3:2 6240x4160" / "65:24 6240x2304" / ...
+    assert syms["hook_pb_show_res"] == 0x03A919D0 and syms["hook_pb_res_prefix"] == 0x03A91904
+    assert bytes(uc.mem_read(0x03A919D0, 8)) == asm("mov r0, #1\nbx lr", 0x03A919D0)
+    assert uc.mem_read(0x03A91904, 4) == asm(f"b {syms['pb_res_tramp']:#x}", 0x03A91904)[:4]
+    assert uc.mem_read(syms["pb_res_tramp"], 4) == asm(f"b {syms['pb_res_prefix']:#x}", syms["pb_res_tramp"])[:4]
+    # aspect state used by the playback text provider: [[0x01A425D0]+0x70]
+    PSTATE = 0x01A4_2100
+    uc.mem_write(0x01A4_25D0, struct.pack("<I", PSTATE))
+    FP = SP + 0x10
+    for asp, dims, exp in (
+        (0, b"5536x4152", b"4:3 5536x4152"),
+        (1, b"6240x4160", b"3:2 6240x4160"),
+        (2, b"6240x3512", b"16:9 6240x3512"),
+        (3, b"4160x4160", b"1:1 4160x4160"),
+        (4, b"6240x2304", b"65:24 6240x2304"),
+        (5, b"5200x4160", b"5:4 5200x4160"),
+    ):
+        uc.mem_write(0x0387_EC50, dims + bytes(0x30 - len(dims)))
+        uc.mem_write(PSTATE, bytes(0x100))
+        uc.mem_write(PSTATE + 0x70, bytes([asp]))
+        uc.mem_write(SP, bytes(0x20))
+        uc.mem_write(FP, struct.pack("<I", RET))
+        uc.reg_write(UC_ARM_REG_FP, FP)
+        uc.reg_write(UC_ARM_REG_SP, SP)
+        uc.emu_start(syms["pb_res_prefix"], RET, count=2000)
+        assert uc.reg_read(UC_ARM_REG_PC) == RET and uc.reg_read(UC_ARM_REG_R0) == 0x0387_EC50
+        out = bytes(uc.mem_read(0x0387_EC50, 0x30)).split(b"\0", 1)[0]
+        assert out == exp, (asp, out)
+    # empty context (no image) stays empty; unknown aspect falls back to 3:2
+    for asp, dims, exp in ((4, b"", b""), (0xFF, b"6240x2304", b"3:2 6240x2304")):
+        uc.mem_write(0x0387_EC50, dims + bytes(0x30 - len(dims)))
+        uc.mem_write(PSTATE, bytes(0x100))
+        uc.mem_write(PSTATE + 0x70, bytes([asp]))
+        uc.mem_write(SP, bytes(0x20))
+        uc.mem_write(FP, struct.pack("<I", RET))
+        uc.reg_write(UC_ARM_REG_FP, FP)
+        uc.reg_write(UC_ARM_REG_SP, SP)
+        uc.emu_start(syms["pb_res_prefix"], RET, count=2000)
+        assert bytes(uc.mem_read(0x0387_EC50, 0x30)).split(b"\0", 1)[0] == exp, (asp, exp)
+    print("  [PASS] Test 17d: playback WxH line forced for all aspects & prefixed with ratio (6 ratios + empty/fallback)")
 
     # Test 18: On-camera SD /LUTS/*.cube dynamic loader (retry, empty, 5 mixed <=2 LSB, 12-file cap at 10)
     uc.mem_write(scl.FS_TASK_TID_VA, b"\x07")
