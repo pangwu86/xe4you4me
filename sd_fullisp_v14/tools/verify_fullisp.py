@@ -780,12 +780,15 @@ def verify_isp(
 
     zero = (0, 0, 0, 10, 0, 0, 0, 0, 0)
     stock = (0, 0, 0, 10, 0, 0, 0, 0, 0)
-    # Film Sim Bracket frames carry the raw custom key 25..36 in ctx[0x5c4]; the entry hook at
-    # 0x02167ebc maps them to the same custom codes as the single-shot slot path (the stock table
-    # only knows keys 1..20 and returned 0, which is why bracket shots had no playback badge).
-    bracket_expect = {25: 0xA00, 26: 0xB00, **{i: 0x901 + i - 27 for i in range(27, 37)}}
+    # Film Sim Bracket frames carry the custom film index 27..38 in ctx[0x5c4] (25 + route
+    # selector 2..13 = NN, RA, L1..L10, i.e. raw key + 2); the entry hook at 0x02167ebc maps it
+    # to the same custom codes as the single-shot slot path (the stock table only knows 1..20 and
+    # returned 0, which is why bracket shots had no playback badge).  An earlier draft assumed
+    # the raw key base 25 and shifted every bracket badge by +2; values 25/26 are NOT custom
+    # and must keep stock parity (0).
+    bracket_expect = {27: 0xA00, 28: 0xB00, **{i: 0x901 + i - 29 for i in range(29, 39)}}
     for mode_byte in (2, 3, 0x21, 0x22, 0x2D):
-        for idx in range(37):
+        for idx in range(40):
             if idx in bracket_expect:
                 assert film_mode(q, mode_byte, idx, zero) == bracket_expect[idx], (mode_byte, idx)
                 counts["exif_filmmode_bracket"] += 1
@@ -805,7 +808,7 @@ def verify_isp(
     # Slot count clamp (count+2): slot 9 with only 1 SD LUT -> clamped 0 -> stock 0x500
     assert film_mode(q, 2, 11, (9, 0, 0, 1, 0, 0, 0, 0, 0)) == 0x500
     counts["exif_filmmode_custom"] += 4
-    print("[PASS] EXIF FilmMode getter: stock parity, NN/RA/L1..L10 codes (single-shot slots), bracket keys 25..36 (60), movie/RAW/clamp")
+    print("[PASS] EXIF FilmMode getter: stock parity, NN/RA/L1..L10 codes (single-shot slots), bracket indices 27..38 (60), movie/RAW/clamp")
 
     verify_playback_filmmode(orig[7], patched[7], counts)
 

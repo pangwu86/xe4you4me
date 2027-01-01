@@ -45,8 +45,9 @@
 
 **根因**：回放徽标链路的源头是 EXIF `FilmMode (0x1401)` getter `0x02167ebc`。原厂只按 `ctx[0x5c4]` 查 20 项跳表（键 1..20）；单张拍自定义胶片时 `ctx[0x5c4]` 落在 `0x2167ff8` 这一路（由 1c 的 SLOT_A 桩按 CTRL 槽位给出 `0xA00/0xB00/0x901..`）。而胶片模拟包围各张在 `0x02170120` 处把每帧原始胶片键 `ctx[0x614]` 拷到 `ctx[0x5c4]`（`ctx[0x5ac]==6`），自定义键为 `25..36`，超出跳表范围，直达 `0x02168040` 返回 0 → EXIF `FilmMode=0` → 回放解码拿不到 `0xA00/0xB00/0x901..` → 无徽标。
 
-**修复**：在 getter 入口 `0x02167ebc`（`push {r4, r5, fp, lr}`）加钩，直接跳 SLOT_A 桩 `exif_film_bracket_hook`（IMG6→SLOT_A 距离约 19.8 MB，直接 `b` 可达，无需 IMG6 跳板）：
-- `ctx[0x5c4] - 25 <= 11` → `25→0xA00`、`26→0xB00`、`27..36→0x901..0x90A`，`bx lr` 返回（不压栈）；
-- 其余键：原样执行 `push/add fp/ldrb r3,[r0,#0x5b0]` 后跳回 `0x02167ec8`，原厂逻辑不变。
+**修复（含一次基准修正）**：在 getter 入口 `0x02167ebc`（`push {r4, r5, fp, lr}`）加钩，直接跳 SLOT_A 桩 `exif_film_bracket_hook`（IMG6→SLOT_A 距离约 19.8 MB，直接 `b` 可达，无需 IMG6 跳板）：
+- 初版按「包围 `ctx[0x5c4]` = 菜单原始键 25..36」映射，实机发现 L1/L2/L5 回放显示成 L3/L4/L7（整体 +2）。原因：包围流水线写入 `ctx[0x5c4]` 的是 **自定义胶片索引 `27..38` = `25 + 路由选择值`**（选择值 2..13 = NN/RA/L1..L10，即 `26 + ID_OFF`，与 SD 加载器 `ml_finalize` 的 `first_key+2` / `base_count+2` 偏移一致），不是原始键 25..36。
+- 修正后：`ctx[0x5c4] - 27 <= 11` → `27→0xA00`、`28→0xB00`、`29..38→0x901..0x90A`，`bx lr` 返回（不压栈）；
+- 其余值（含 25/26）：原样执行 `push/add fp/ldrb r3,[r0,#0x5b0]` 后跳回 `0x02167ec8`，原厂逻辑不变。
 
-`0x02167ff8` 的原钩子保留（单张路径不受影响）。离线验证：`verify_fullisp` 对 5 种 mode × 键 0..36 做原厂一致性/自定义码断言（stock 125 + bracket 60 + slot 16），`build.py --validate` 全过。
+`0x02167ff8` 的原钩子保留（单张路径不受影响）。离线验证：`verify_fullisp` 对 5 种 mode × 值 0..39 做原厂一致性/自定义码断言（stock 125 + bracket 60 + slot 16），`build.py --validate` 全过。

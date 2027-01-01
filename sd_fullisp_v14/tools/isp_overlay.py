@@ -218,18 +218,22 @@ def apply_r7_overlay(
     buf.extend(bytes((-len(buf)) % 8))
 
     # 1c2. EXIF FilmMode getter entry hook (IMG6 0x02167ebc `push {r4, r5, fp, lr}`).
-    #      Film Simulation Bracket frames carry the RAW custom film key 25..36 in ctx[0x5c4]
+    #      Film Simulation Bracket frames carry the custom film index 27..38 in ctx[0x5c4]
     #      (0x02170120: ctx[0x5ac]==6 -> ctx[0x5c4]=ctx[0x614]; 0x0217012c copies the per-frame
-    #      bracket film key).  Stock 0x02167ef0 only dispatches keys 1..20 (jump table 0x2167f00)
-    #      and returns 0 for 25..36, so bracket shots got EXIF FilmMode 0 and no playback badge.
+    #      bracket film index).  Note the encoding is NOT the raw setting key 25..36: the bracket
+    #      pipeline stores 25 + route selector (selector 2..13 = NN, RA, L1..L10, i.e. 26 + ID_OFF,
+    #      the same +2 offset the menu loader uses: first_key+2 / entry base_count+2), so
+    #        27 NN -> 0xA00, 28 RA -> 0xB00, 29..38 L1..L10 -> 0x901..0x90A
+    #      Stock 0x02167ef0 only dispatches 1..20 (jump table 0x2167f00) and returns 0 for these,
+    #      so bracket shots got EXIF FilmMode 0 and no playback badge (an r16 draft assumed the
+    #      raw key base 25 and shifted every bracket badge by +2; fixed here).
     #      Single-shot custom films use ctx[0x5c4]=10 (donor NN) and are handled by 1c (hook at
-    #      0x02167ff8).  Here we map the bracket keys directly, BEFORE the stock prologue, and
-    #      fall through to the untouched stock body for every other key:
-    #         25 NN -> 0xA00, 26 RA -> 0xB00, 27..36 L1..L10 -> 0x901..0x90A
+    #      0x02167ff8).  Here we map the bracket index directly, BEFORE the stock prologue, and
+    #      fall through to the untouched stock body for every other value.
     exif_film_bracket_va = SLOT_A_BASE + len(buf)
     exif_film_bracket_code = asm(f"""
         ldrb   r3, [r0, #0x5c4]
-        sub    ip, r3, #25
+        sub    ip, r3, #27
         cmp    ip, #11
         bhi    ef_stock
         cmp    ip, #0
