@@ -235,7 +235,7 @@ def _emit_asm(
     ml_finalize:
         str     r6, [sl, #{OFF_COUNT}]
         sub     r4, r11, #{sd_lit_va - menu_meta_va:#x}
-        mov     r5, #7
+        mov     r5, #10
     ml_menu_loop:
         ldmia   r4!, {{r0, r1, r2}}
         add     r0, r0, r1, lsl #3

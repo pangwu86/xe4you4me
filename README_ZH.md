@@ -30,12 +30,13 @@
 | **回放自定义名称与图标** | IMG7 回放 FilmMode 解码器（`0x0417cbbc`）对未知码返回 `0xFF`（无胶片图标）；钩住其默认分支（`0x0417ccdc`）到 IMG7 代码洞（`0x03dd8fc0`，52 B 桩），按槽位写入虚拟回放索引 `16`–`27`（`NN` → `16`、`RA` → `17`、`L1`–`L10` → `18`–`27`）。同一代码洞最后 12 B 放 12 字节跳板，钩住回放胶片谓词（`0x03a903e8`，经 SLOT_A 桩）让这些索引选中 36×36 胶片徽标项，再由共享 GVFF 查找辅助函数把原厂胶片徽标 `0xff0003a9`–`0xff0003ba` 重定向到我们合成的 36×36 OSD 徽标 `0xff000ef2`–`0xff000efd`（`NN`/`RA`/`L1`–`L10`）。效果：自定义槽位照片回放显示自定义名称徽标；原厂照片与原厂/未知码保持原样。（回放界面只渲染胶片徽标图标，没有显示长 `TITLE` 文本的字段。） |
 | **XPan 画幅** | 新增 `L 4:3`、`L 5:4`、`L 65:24`（XPan）画幅，实时取景裁切、分辨率文字、9 个原生 GVFF 矢量图标、AF-C 追踪框边界修复。**持久化安全**：设置镜像提交前自动把新增画幅值钳制为 `16:9`，停留在新增画幅直接关机/重启不会卡死原厂系统（下次开机会回到 `16:9`）。 |
 | **C1–C7 保存自定义 LUT 槽位** | 每次切换/保存自定义设置库（`0x0113D9B4`）时，在设置记录块未用尾部同步写/读在用的静态/视频/RAW 自定义 LUT 槽位；C1–C7 各自记住自己的槽位，切库即恢复，库间复制/恢复出厂设置一并处理。 |
+| **胶片模拟包围支持自定义胶片** | 三个胶片模拟包围选择（`FILM SELECT 1/2/3`，设置 `0x0438`/`0x0439`/`0x043a`）的菜单里都能选到新增胶片 `NN`、`RA`、`L1`–`L10`，包围拍摄时图像也真正套用对应 LUT/三层 ISP（包围选择值 25..36 直接映射到 LUT 槽位 1..12）。原厂 0..20 档位保持不变。 |
 | **静态 + 视频 + 回放 `RAW处理`** | 静态拍摄、视频模式（`0x0430`）与回放 **`RAW处理`（`0x067d`）** 全面打通；`RAW处理` 界面右侧对齐显示，支持图标与 `L1`–`L10` 互转，且静态/视频/RAW 槽位相互隔离。 |
 
 ### 验证状态
 - **`r13` 核心功能**（SD 快速启动、XPan、`NN`/`RA` 三层 ISP、彩色横幅、动态 `/LUTS/*.cube`、视频与 `RAW处理` 互转、纯净 `.RAF`）：已在 **X-E4 实机**验证通过。
 - **`r14` 中英文多语言描述切换**（基于 `LANG_ID_VA = 0x01A6_D634`）：已通过 **离线 Unicorn 全量回归验证**，**待实机切换英语菜单复测**。
-- **本地 `r15` 工作区改动**（UTF-8 中文 `TITLE`、`TITLE` 始终优先、`DESCRIPTION` 说明行、16³ 最优拟合 LUT、`deploy_sd.py`、自定义槽位 EXIF `FilmMode` 标注、回放 FilmMode 解码钩子与回放自定义名称/图标徽标、**XPan 新增画幅持久化兜底**、**C1–C7 保存/恢复自定义 LUT 槽位**）：**仅离线 Unicorn 验证通过**，待实机复测；清单见 [`docs/HARDWARE_VERIFICATION.md`](docs/HARDWARE_VERIFICATION.md)。
+- **本地 `r15` 工作区改动**（UTF-8 中文 `TITLE`、`TITLE` 始终优先、`DESCRIPTION` 说明行、16³ 最优拟合 LUT、`deploy_sd.py`、自定义槽位 EXIF `FilmMode` 标注、回放 FilmMode 解码钩子与回放自定义名称/图标徽标、**XPan 新增画幅持久化兜底**、**C1–C7 保存/恢复自定义 LUT 槽位**、**胶片模拟包围支持自定义胶片**）：**仅离线 Unicorn 验证通过**，待实机复测；清单见 [`docs/HARDWARE_VERIFICATION.md`](docs/HARDWARE_VERIFICATION.md)。
 
 ---
 
@@ -72,8 +73,8 @@ python -B build.py --check
 - `output/XE4_HYB2_XPAN_FULLISP_XM5_v201_r14/ffboot.bin`
 
 当前构建参考校验值：
-- `ffinit.bin`：`43,584 B`，SHA-256 `a2ec5e3a33c040713852841edb8533a41a6381f5df91dd50a96e2c0db45ab839`
-- `ffboot.bin`：`494,400 B`，SHA-256 `d93c3764bfeba9f207a60f8c85442f587af5b4c1941f71c501e68de80a568724`
+- `ffinit.bin`：`43,584 B`，SHA-256 `46b57783892be4d1292929b339bb479595e6fe434bf35958e11b763c8567e9c6`
+- `ffboot.bin`：`495,544 B`，SHA-256 `636756d73afb8d463ee40082e056baed02b71565407d391796d5ca49f4eb0e83`
 
 ### 4. 准备 /LUTS 并部署到 SD 卡
 ```bash
@@ -112,7 +113,7 @@ python -B deploy_sd.py --sd /Volumes/XE4 --eject
 ## 离线验证说明
 
 `build.py` 会自动执行完整验证流程：
-- **19/19 Unicorn ARM32 测试**（`sd_fullisp_v14/tools/test_sd14.py`）：菜单重定位、GVFF 图标、350×68 横幅、`RAW处理` 右对齐、Still/Movie/RAW 独立状态机、`IN_RAW_DEV_VA` 开关、中英文语言切换描述、`SD /LUTS/*.cube` 加载器（含全路径 `._*`/`.ub~` 隐藏文件过滤、UTF-8 中文 `TITLE`/`DESCRIPTION` 解码、`TITLE` 始终优先、`DESCRIPTION` 说明行）、Slot 3 exFAT 跨扇区双扇区缓冲与 `01_..10_` 排序还原，以及 F-Log/color_en 旁路隔离；
+- **19/19 Unicorn ARM32 测试**（`sd_fullisp_v14/tools/test_sd14.py`）：菜单重定位、GVFF 图标、350×68 横幅、`RAW处理` 右对齐、Still/Movie/RAW 独立状态机、`IN_RAW_DEV_VA` 开关、中英文语言切换描述、`SD /LUTS/*.cube` 加载器（含全路径 `._*`/`.ub~` 隐藏文件过滤、UTF-8 中文 `TITLE`/`DESCRIPTION` 解码、`TITLE` 始终优先、`DESCRIPTION` 说明行）、Slot 3 exFAT 跨扇区双扇区缓冲与 `01_..10_` 排序还原、胶片模拟包围（`0x0438`..`0x043a`）自定义菜单/键表/翻译表/可用性/ctx 路由，以及 F-Log/color_en 旁路隔离；
 - **X-M5 ARM64 原生回放对照**（`verify_fullisp.py` + `xm5_native.py`）：逐条比对 X-M5 v1.30 色彩矩阵、C/AB 表与 B2 色调曲线；
 - **HYB2 Payload CRC 与 SD 启动桩检查**：确保 `ffinit.bin` / `ffboot.bin` 校验与布局无误，且未触及 `IMG1` 与原厂参数库；
 - *（如果本地不存在早期里程碑 `output/XE4_NN_RA_v201/FWUP0026.DAT`，脚本会自动跳过可选的 legacy M1 对照检查。）*

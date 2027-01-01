@@ -361,6 +361,38 @@ def verify_all_unicorn(
         r3 = struct.unpack("<I", uc.mem_read(r_va + 3 * 4, 4))[0]
         assert r1 == r7.FILM_SIM_GVFF_BASE + r7.MAX_TOTAL_CUSTOM + sim_i, (sim_i, hex(r1))
         assert r3 == r7.STR_RAW_NAME_BASE_RID + sim_i, (sim_i, hex(r3))
+    # Film Simulation Bracketing selects 1..3 (0x438/0x439/0x43a): relocated keys/rows + 10-entry menu_meta
+    assert len(meta["menu_meta"]) == 10
+    for desc_va, sid in (
+        (r7.DESC_FILM_BKT1, 0x0438), (r7.DESC_FILM_BKT2, 0x0439), (r7.DESC_FILM_BKT3, 0x043A),
+    ):
+        w = struct.unpack_from("<8I", expected_patched[5], desc_va - B5)
+        assert w[1] == sid and w[2] == 8 and w[3] == 0 and w[4] == 0x0150_940C, (hex(desc_va), [hex(x) for x in w])
+        k_va, r_va = meta["new_ptrs"][desc_va]
+        assert (w[5], w[6]) == (k_va, r_va) and (k_va, r_va) == (
+            struct.unpack_from("<I", expected_patched[5], desc_va + 20 - B5)[0],
+            struct.unpack_from("<I", expected_patched[5], desc_va + 24 - B5)[0],
+        )
+        orig_k = struct.unpack_from("<I", origs[5], desc_va + 20 - B5)[0]
+        orig_r = struct.unpack_from("<I", origs[5], desc_va + 24 - B5)[0]
+        for j in range(18):
+            assert uc.mem_read(k_va + j * 8, 8) == origs[5][orig_k - B5 + j * 8 : orig_k - B5 + j * 8 + 8]
+            assert uc.mem_read(r_va + j * 48, 48) == origs[5][orig_r - B5 + j * 48 : orig_r - B5 + j * 48 + 48]
+        for j, want_k in enumerate((25, 26)):
+            assert struct.unpack("<2I", uc.mem_read(k_va + (18 + j) * 8, 8)) == (want_k, 0)
+        assert struct.unpack("<2I", uc.mem_read(k_va + 20 * 8, 8)) == (0x7FFF_FFFE, 0)
+        assert struct.unpack("<2I", uc.mem_read(k_va + 30 * 8, 8)) == (0x7FFF_FFFE, 0)
+        for sim_i in range(r7.MAX_TOTAL_CUSTOM):
+            row = bytes(uc.mem_read(r_va + (18 + sim_i) * 48, 48))
+            assert struct.unpack_from("<3I", row, 0) == (
+                0, r7.FILM_SIM_GVFF_BASE + sim_i, r7.STR_NAME_BASE_RID + sim_i,
+            ), (sid, sim_i)
+            assert row[12:] == bytes(36)
+    # 0x438/0x439/0x43a translation table pointer patched in IMG5 (stock 0x014b8110 -> SLOT_A)
+    for off in (0, 4, 8):
+        ptr_va = r7.SET_TRANS_438_PTR_VA + off
+        assert struct.unpack_from("<I", origs[5], ptr_va - B5)[0] == r7.STOCK_TRANS_438_VA
+        assert struct.unpack_from("<I", expected_patched[5], ptr_va - B5)[0] == meta["trans_438_va"]
     # Relocated XPan aspect-ratio hook (0x03aa_b250 -> 0x03dd_8f78)
     for r2_v, exp_pc, exp_r7, exp_r6 in (
         (0, 0x03AA_B260, 0x15A0, 0x1038),
@@ -476,7 +508,70 @@ def verify_all_unicorn(
         uc.emu_start(sd.SET_TRANS_FN_VA, RET, count=2000)
         assert uc.reg_read(UC_ARM_REG_R0) == 6
         assert uc.mem_read(sd.SET_TRANS_ERR_FLAG_VA, 1)[0] == 0
-    print("  [PASS] Test 7: 0x01142ae4 exact for 0x42d/0x430 (25..36) and 0x67d (18..29), [0x0170f7cc]==0")
+    # 0x438/0x439/0x43a (bracket film selects): custom 25..36 round-trip col0 <-> col2; stock rows unchanged
+    for sid in (0x0438, 0x0439, 0x043A):
+        for key in range(25, 37):
+            for r2, r3 in ((1, 3), (3, 1)):
+                uc.mem_write(sd.SET_TRANS_ERR_FLAG_VA, b"\xAA")
+                uc.reg_write(UC_ARM_REG_R0, sid); uc.reg_write(UC_ARM_REG_R1, key)
+                uc.reg_write(UC_ARM_REG_R2, r2); uc.reg_write(UC_ARM_REG_R3, r3)
+                uc.reg_write(UC_ARM_REG_SP, SP); uc.reg_write(UC_ARM_REG_LR, RET)
+                uc.emu_start(sd.SET_TRANS_FN_VA, RET, count=2000)
+                assert uc.reg_read(UC_ARM_REG_R0) == key, (sid, key, r2, r3)
+                assert uc.mem_read(sd.SET_TRANS_ERR_FLAG_VA, 1)[0] == 0
+        for v, fwd in ((1, 0), (0xD, 0xB), (0xB, 0x9), (0x17, 0x11)):
+            uc.reg_write(UC_ARM_REG_R0, sid); uc.reg_write(UC_ARM_REG_R1, v)
+            uc.reg_write(UC_ARM_REG_R2, 1); uc.reg_write(UC_ARM_REG_R3, 3)
+            uc.reg_write(UC_ARM_REG_SP, SP); uc.reg_write(UC_ARM_REG_LR, RET)
+            uc.emu_start(sd.SET_TRANS_FN_VA, RET, count=2000)
+            assert uc.reg_read(UC_ARM_REG_R0) == fwd, (sid, v, fwd)
+    # 0x010255a8 availability hook: 0x438/0x439/0x43a accept 25..36, stock values unchanged
+    for mode, sid, val, want in (
+        (1, 0x438, 0, 1), (1, 0x438, 1, 0), (1, 0x438, 3, 0),
+        (36, 0x438, 0, 1), (36, 0x438, 3, 1), (36, 0x438, 0xD, 1), (36, 0x438, 4, 0), (36, 0x438, 0x17, 0),
+        (36, 0x439, 1, 1), (36, 0x43A, 0x12, 1), (33, 0x43A, 0x15, 0),
+    ):
+        uc.reg_write(UC_ARM_REG_R0, mode); uc.reg_write(UC_ARM_REG_R1, sid); uc.reg_write(UC_ARM_REG_R2, val)
+        uc.reg_write(UC_ARM_REG_SP, SP); uc.reg_write(UC_ARM_REG_LR, RET)
+        uc.emu_start(0x0102_55A8, RET, count=2000)
+        assert uc.reg_read(UC_ARM_REG_R0) == want, (mode, hex(sid), val, want)
+    for sid in (0x438, 0x439, 0x43A):
+        for mode in (1, 33, 36, 45):
+            for key in range(25, 37):
+                uc.reg_write(UC_ARM_REG_R0, mode); uc.reg_write(UC_ARM_REG_R1, sid); uc.reg_write(UC_ARM_REG_R2, key)
+                uc.reg_write(UC_ARM_REG_SP, SP); uc.reg_write(UC_ARM_REG_LR, RET)
+                uc.emu_start(0x0102_55A8, RET, count=2000)
+                assert uc.reg_read(UC_ARM_REG_R0) == 1, (mode, hex(sid), key)
+    # 0x01fffdcc ctx film hook: stock parity 0..24 (incl. producer hook on class 6), custom 25..36 -> class + ID_OFF
+    stock_cls = {
+        0: 0, 1: 5, 2: 0, 3: 4, 4: 2, 5: 3, 6: 1, 7: 2, 8: 2, 9: 2, 10: 2, 11: 6, 12: 7, 13: 8,
+        14: 12, 15: 14, 16: 13, 17: 15, 18: 9, 19: 10, 20: 11, 21: 0, 22: 0, 23: 0, 24: 0,
+    }
+    uc.mem_write(CUSTOM_LUT_COUNT_VA, bytes(4))
+    uc.mem_write(ACTIVE_STILL_SLOT_VA, bytes(4))
+    uc.mem_write(ACTIVE_MOVIE_SLOT_VA, bytes(4))
+    uc.mem_write(ACTIVE_RAW_SLOT_VA, bytes(4))
+    uc.mem_write(r7.MODE_FLAG_VA, b"\x00")
+    for film_v in range(25):
+        uc.mem_write(ISP_CTX, bytes(0x100))
+        uc.mem_write(ISP_CTX + 0x71, b"\x9b")
+        uc.reg_write(UC_ARM_REG_R0, ISP_CTX + 0x5A); uc.reg_write(UC_ARM_REG_R1, film_v)
+        uc.reg_write(UC_ARM_REG_SP, SP); uc.reg_write(UC_ARM_REG_LR, RET)
+        uc.emu_start(0x01FF_FDCC, RET, count=4000)
+        assert uc.reg_read(UC_ARM_REG_SP) == SP
+        assert uc.mem_read(ISP_CTX + 0x5A, 1)[0] == stock_cls[film_v], film_v
+        assert uc.mem_read(ISP_CTX + 0x71, 1)[0] == 0, film_v
+    for key in range(25, 37):
+        for fn_va, args in ((0x01FF_FDCC, (ISP_CTX + 0x5A, key)), (0x0200_0300, (ISP_CTX, key))):
+            uc.mem_write(ISP_CTX, bytes(0x100))
+            uc.reg_write(UC_ARM_REG_R0, args[0]); uc.reg_write(UC_ARM_REG_R1, args[1])
+            uc.reg_write(UC_ARM_REG_SP, SP); uc.reg_write(UC_ARM_REG_LR, RET)
+            uc.emu_start(fn_va, RET, count=4000)
+            assert uc.reg_read(UC_ARM_REG_SP) == SP
+            assert uc.mem_read(ISP_CTX + 0x5A, 1)[0] == (10 if key <= 26 else 6), key
+            assert uc.mem_read(ISP_CTX + 0x71, 1)[0] == key - 24, key
+    uc.mem_write(CUSTOM_LUT_COUNT_VA, struct.pack("<I", 99))  # restore Test 3's clamped-10 count for Test 9
+    print("  [PASS] Test 7: 0x01142ae4 exact for 0x42d/0x430 (25..36), 0x67d (18..29), 0x438..0x43a (25..36 identity); availability & ctx film hooks exact, [0x0170f7cc]==0")
 
     # Test 8: All 63 GVFF IDs (0xff000ec5..0xff000f03: 9 XPan + 48 Film Sim + 6 350x68 banners)
     expected_dims = (
@@ -1107,7 +1202,7 @@ def verify_all_unicorn(
     uc.mem_write(SD_LOAD_STATE_VA, bytes(4))
     assert _run_loader([], mounted=0) == (0, 10)  # state stays 0, count untouched
 
-    # 18b: Empty/missing /LUTS sets state=2, count=0, leaving only NN/RA in all 7 menus
+    # 18b: Empty/missing /LUTS sets state=2, count=0, leaving only NN/RA in all 10 menus
     assert _run_loader([], mounted=4) == (2, 0)
     for kva, bc, fk in meta["menu_meta"]:
         vals = [struct.unpack("<I", uc.mem_read(kva + (bc + j) * 8, 4))[0] for j in range(3)]

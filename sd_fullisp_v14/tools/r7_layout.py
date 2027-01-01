@@ -1,4 +1,4 @@
-"""X-E4 v2.01 HYB2 r7 layout, 7-menu relocation, 12x4 GVFF icons, strings, and Cortex-A7 loader stub.
+"""X-E4 v2.01 HYB2 r7 layout, 10-menu relocation, 12x4 GVFF icons, strings, and Cortex-A7 loader stub.
 
 Strictly isolated in sd_fullisp_v7; never modifies root tools/ or earlier milestones.
 """
@@ -62,7 +62,7 @@ MAX_TOTAL_CUSTOM     = 2 + MAX_SD_LUTS  # 12 (NN + RA + up to 10 SD .cube LUTs)
 SD_SCRATCH_VA        = 0x00F1_0000  # 60 KiB streaming parser scratch (0x00f10000..0x00f1f000)
 
 SLOT_A_LUT_OFF       = 0x0000_0000  # 2 * 0x8000 = 0x10000 (NN, RA)
-SLOT_A_TBL_OFF       = 0x0001_0000  # 0x7000 for 7 menu tables + 2 trans tables + meta
+SLOT_A_TBL_OFF       = 0x0001_0000  # 0x7000 for 10 menu tables + 3 trans tables + meta
 SLOT_A_STR_OFF       = 0x0001_7000  # 24 * 0x40 = 0x600 (0x0cd4..0x0ceb)
 SLOT_A_GVFF_DIR_OFF  = 0x0001_7600  # 57 * 12 = 684 B <= 0x300 (0xff000ec5..0xff000efd)
 SLOT_A_GVFF_OFF      = 0x0001_7900  # relocated XPan + 48 Film Sim GVFF blobs
@@ -118,12 +118,24 @@ DESC_MOVIE_CUSTOM    = 0x0150_9C8C  # sid=0x430, shares Movie Main
 
 DESC_RAW_FSIM        = 0x014F_1B9C  # sid=0x67d, base=18
 
+# Film Simulation Bracketing select 1..3 (0x438/0x439/0x43a): descriptors start 4 B earlier at
+# the parent-table child pointers 0x150880c / 0x1508c54 / 0x150909c (words[5]=keys, words[6]=rows;
+# 18 stock keys, rows are 48 B: w0=0, w1=GVFF icon, w2=name rid).
+DESC_FILM_BKT1       = 0x0150_880C  # sid=0x438 (child of 0x150940C)
+DESC_FILM_BKT2       = 0x0150_8C54  # sid=0x439
+DESC_FILM_BKT3       = 0x0150_909C  # sid=0x43a
+DESC_FILM_BKT_SIDS   = (0x0438, 0x0439, 0x043A)
+
 # Stock translation tables
 SET_TRANS_42D_PTR_VA = 0x0168_7438
 SET_TRANS_430_PTR_VA = 0x0168_7444
 SET_TRANS_67D_PTR_VA = 0x0168_7D78
+SET_TRANS_438_PTR_VA = 0x0168_7464  # 0x438/0x439/0x43a pointers (stride 4, contiguous)
 STOCK_TRANS_42D_VA   = 0x014B_8300  # 24 rows * 16 B + terminator
 STOCK_TRANS_67D_VA   = 0x014C_58F0  # 18 rows * 16 B + terminator
+STOCK_TRANS_438_VA   = 0x014B_8110  # 23 rows * 16 B + terminator (bracket film selects)
+TRANS_FFFF           = 0xFFFF
+TRANS_NONE           = 0x7FFF_FFFE
 
 # Additional IMG6/IMG7 hook sites for r7/r8
 MODE_FLAG_VA         = 0x01A7_0054  # 0x2d=Movie, else Still (drive mode lives here too; NOT Playback!)
@@ -505,7 +517,7 @@ def extract_xm5_banners_and_synth_lut(root: Path, orig1: bytes) -> list[tuple[tu
 
 
 def build_r7_ram_base(raw_stock: bytes, root: Path) -> tuple[dict[int, bytes], dict[int, bytes], bytearray, dict]:
-    """Build M1B base + r7 SLOT_A (NN/RA + 7 dynamic menus + 2 trans tables + 24 strings + 57 GVFF icons)."""
+    """Build M1B base + r7 SLOT_A (NN/RA + 10 dynamic menus + 3 trans tables + 24 strings + 57 GVFF icons)."""
     origs, m1b = hyb2.build_xpan_ram_images(raw_stock)
     stock_view = raw_stock.translate(sd.packer.COMPLEMENT)
     slot3_desc = None
@@ -551,21 +563,28 @@ def build_r7_ram_base(raw_stock: bytes, root: Path) -> tuple[dict[int, bytes], d
     import xm5_grid
     xm5_grid.project(root, slot_a, lut_sources)
 
-    # 2. Relocate & pre-allocate all 7 Film Sim menu tables (each has base + 12 rows, initially terminated at base + 2!)
+    # 2. Relocate & pre-allocate all 10 Film Sim menu tables (7 Still/Movie/RAW + 3 bracket selects),
+    #    each has base + 12 rows, initially terminated at base + 2!
     tbl_cur = SLOT_A_TBL_OFF
     menu_meta: list[tuple[int, int, int]] = []  # (keys_va, base_count, first_custom_key)
     new_ptrs: dict[int, tuple[int, int]] = {}
 
     def _relocate(desc_va: int, mode: str) -> tuple[int, int]:
-        """mode in {'still_direct', 'still_q', 'still_main', 'movie_direct', 'movie_q', 'movie_main', 'raw_dev'}."""
+        """mode in {'still_direct', 'still_q', 'still_main', 'movie_direct', 'movie_q', 'movie_main',
+        'raw_dev', 'bracket'}."""
         nonlocal tbl_cur
         words = struct.unpack_from("<8I", orig5, desc_va - B5)
         keys_va, rows_va = words[5], words[6]
+        if mode == "bracket":
+            assert words[1] in DESC_FILM_BKT_SIDS, (hex(desc_va), hex(words[1]))
         keys_entries: list[tuple[int, int]] = []
         rows_entries: list[bytes] = []
         i = 0
         tmpl_idx = -1
-        target_key = 5 if mode == "raw_dev" else 12
+        if mode == "bracket":
+            target_key = 0
+        else:
+            target_key = 5 if mode == "raw_dev" else 12
         while True:
             k, sub = struct.unpack_from("<2I", orig5, keys_va - B5 + i * 8)
             if k == 0x7FFF_FFFE:
@@ -577,6 +596,8 @@ def build_r7_ram_base(raw_stock: bytes, root: Path) -> tuple[dict[int, bytes], d
             i += 1
         assert tmpl_idx >= 0, f"template key {target_key} not found in {hex(desc_va)}"
         base_count = len(keys_entries)
+        if mode == "bracket":
+            assert base_count == 18, (hex(desc_va), base_count)
         tmpl_row = rows_entries[tmpl_idx]
         first_key = 18 if mode == "raw_dev" else 25
 
@@ -594,6 +615,10 @@ def build_r7_ram_base(raw_stock: bytes, root: Path) -> tuple[dict[int, bytes], d
             if mode == "raw_dev":
                 struct.pack_into("<I", nr, 1 * 4, FILM_SIM_GVFF_BASE + MAX_TOTAL_CUSTOM + sim_i)
                 struct.pack_into("<I", nr, 3 * 4, STR_RAW_NAME_BASE_RID + sim_i)
+            elif mode == "bracket":
+                # Stock bracket row shape: w0=0, w1=GVFF film icon, w2=name rid, rest zero.
+                nr = bytearray(48)
+                struct.pack_into("<3I", nr, 0, 0, FILM_SIM_GVFF_BASE + sim_i, name_rid)
             elif mode.endswith("_q"):
                 struct.pack_into("<I", nr, 4 * 4, FILM_SIM_GVFF_BASE + 2 * MAX_TOTAL_CUSTOM + sim_i)
             else:
@@ -634,9 +659,14 @@ def build_r7_ram_base(raw_stock: bytes, root: Path) -> tuple[dict[int, bytes], d
     new_ptrs[DESC_MOVIE_CUSTOM] = m_main
 
     new_ptrs[DESC_RAW_FSIM]     = _relocate(DESC_RAW_FSIM,      "raw_dev")
-    assert len(menu_meta) == 7
 
-    # 2b. Relocate & extend both setting translation tables (0x042d/0x0430 and 0x067d)
+    # Film Simulation Bracketing (0x0438/0x0439/0x043a) three per-frame film selectors
+    new_ptrs[DESC_FILM_BKT1]    = _relocate(DESC_FILM_BKT1,     "bracket")
+    new_ptrs[DESC_FILM_BKT2]    = _relocate(DESC_FILM_BKT2,     "bracket")
+    new_ptrs[DESC_FILM_BKT3]    = _relocate(DESC_FILM_BKT3,     "bracket")
+    assert len(menu_meta) == 10
+
+    # 2b. Relocate & extend all three setting translation tables (0x042d/0x0430, 0x067d and 0x0438 bracket)
     st42d = orig5[STOCK_TRANS_42D_VA - B5 : STOCK_TRANS_42D_VA - B5 + 24 * 16]
     assert struct.unpack_from("<4I", orig5, STOCK_TRANS_42D_VA - B5 + 24 * 16) == (0xFFFF, 0xFFFF, 0xFFFF, 0xFFFF)
     r12 = st42d[12 * 16 : 13 * 16]
@@ -655,7 +685,22 @@ def build_r7_ram_base(raw_stock: bytes, root: Path) -> tuple[dict[int, bytes], d
     slot_a[tbl_cur : tbl_cur + len(t67d_blob)] = t67d_blob
     tbl_cur = (tbl_cur + len(t67d_blob) + 3) & ~3
 
-    # 2c. Write 7-entry MENU_META_TBL ({keys_va, base_count, first_custom_key} * 7)
+    # 0x438 family (bracket selects): stock rows map stored col0 -> internal col2 (and back for the
+    # 0x814 UI mirror).  Custom rows 25+i are identity in both columns so getter/mirror round-trip.
+    st438 = orig5[STOCK_TRANS_438_VA - B5 : STOCK_TRANS_438_VA - B5 + 23 * 16]
+    assert struct.unpack_from("<4I", orig5, STOCK_TRANS_438_VA - B5 + 23 * 16) == (0xFFFF, 0xFFFF, 0xFFFF, 0xFFFF)
+    assert struct.unpack("<4I", st438[0 * 16 : 1 * 16]) == (0x1, TRANS_NONE, 0x0, 0x1)
+    assert struct.unpack("<4I", st438[12 * 16 : 13 * 16]) == (0xD, TRANS_NONE, 0xB, 0x5)
+    assert struct.unpack("<4I", st438[22 * 16 : 23 * 16]) == (0x17, TRANS_NONE, 0x11, TRANS_NONE)
+    cust438 = b"".join(
+        struct.pack("<4I", 25 + i, TRANS_NONE, 25 + i, TRANS_NONE) for i in range(MAX_TOTAL_CUSTOM)
+    )
+    t438_blob = st438 + cust438 + struct.pack("<4I", 0xFFFF, 0xFFFF, 0xFFFF, 0xFFFF)  # covers keys 25..36
+    trans_438_va = SLOT_A_BASE + tbl_cur
+    slot_a[tbl_cur : tbl_cur + len(t438_blob)] = t438_blob
+    tbl_cur = (tbl_cur + len(t438_blob) + 3) & ~3
+
+    # 2c. Write 10-entry MENU_META_TBL ({keys_va, base_count, first_custom_key} * 10)
     menu_meta_va = SLOT_A_BASE + tbl_cur
     meta_blob = b"".join(struct.pack("<3I", kva, bc, fk) for kva, bc, fk in menu_meta)
     slot_a[tbl_cur : tbl_cur + len(meta_blob)] = meta_blob
@@ -915,6 +960,10 @@ def build_r7_ram_base(raw_stock: bytes, root: Path) -> tuple[dict[int, bytes], d
     struct.pack_into("<I", img5, SET_TRANS_42D_PTR_VA - B5, trans_42d_va)
     struct.pack_into("<I", img5, SET_TRANS_430_PTR_VA - B5, trans_42d_va)
     struct.pack_into("<I", img5, SET_TRANS_67D_PTR_VA - B5, trans_67d_va)
+    for sid in DESC_FILM_BKT_SIDS:
+        ptr_va = SET_TRANS_438_PTR_VA + (sid - DESC_FILM_BKT_SIDS[0]) * 4
+        assert struct.unpack_from("<I", orig5, ptr_va - B5)[0] == STOCK_TRANS_438_VA, hex(sid)
+        struct.pack_into("<I", img5, ptr_va - B5, trans_438_va)
 
     assert bytes(img5[sd.SLOT6_UNPACK_VA - B5 : sd.SLOT6_UNPACK_VA - B5 + 8]) == asm(
         "push {r4, r5, r6, r7, r8, fp, lr}; add fp, sp, #0x18", sd.SLOT6_UNPACK_VA
@@ -992,6 +1041,7 @@ def build_r7_ram_base(raw_stock: bytes, root: Path) -> tuple[dict[int, bytes], d
         "sd_kw_tbl_va": sd_kw_tbl_va,
         "trans_42d_va": trans_42d_va,
         "trans_67d_va": trans_67d_va,
+        "trans_438_va": trans_438_va,
         "lut_sources": lut_sources,
         "gvff_relocated": gvff_relocated,
         "banner_widgets": banner_widgets,

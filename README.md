@@ -30,12 +30,13 @@ English | [简体中文](README_ZH.md)
 | **Playback Custom Name & Icon** | The IMG7 playback FilmMode decoder (`0x0417cbbc`) returns `0xFF` (no film icon) for unknown codes; its default branch (`0x0417ccdc`) is hooked to a 52 B stub in the IMG7 code cave (`0x03dd8fc0`) that stores virtual playback indices `16`–`27` (`NN` → `16`, `RA` → `17`, `L1`–`L10` → `18`–`27`). A 12 B veneer in the last bytes of the same cave hooks the playback film predicate (`0x03a903e8`, via a SLOT_A stub) so those indices select the 36×36 film-badge item, and the shared GVFF lookup helper redirects stock film badges `0xff0003a9`–`0xff0003ba` to our synthesized 36×36 OSD badges `0xff000ef2`–`0xff000efd` (`NN`/`RA`/`L1`–`L10`). Result: playback shows the custom name badge for custom photos; stock photos and stock/unknown codes keep stock behaviour. (The playback display renders a film badge icon only — there is no text field for the long `TITLE` there.) |
 | **XPan Aspect Ratios** | Adds `L 4:3`, `L 5:4`, and `L 65:24` (XPan) aspect ratios with live-view crop, resolution labels, 9 GVFF vector icons, and AF-C tracking bbox fix. **Persistence-safe**: the added ratio values are clamped to `16:9` before the settings image is committed, so powering off/rebooting on an added ratio cannot freeze stock firmware (the next boot returns to `16:9`). |
 | **C1–C7 Custom LUT Slot Memory** | Every custom-setting library switch/save (`0x0113D9B4`) now mirrors the active Still/Movie/RAW custom LUT slots in the unused tail of each library's 0x400-byte record block: C1–C7 each remember their own slot, switching a library restores it, and library-to-library copies / factory resets carry or clear it consistently. |
+| **Film Simulation Bracketing with Custom Films** | All three bracketing selects (`FILM SELECT 1/2/3`, settings `0x0438`/`0x0439`/`0x043a`) now offer the custom films `NN`, `RA`, `L1`–`L10`, and bracket shots actually apply the matching LUT / 3-layer ISP (bracket value 25..36 routes straight to LUT slot 1..12). Stock values 0..20 are untouched. |
 | **Still + Movie + Playback RAW Conv** | Full support across Still, Movie (`0x0430`), and Playback **`RAW Conversion` (`0x067d`)** with right-aligned GVFF icon UI, cross-conversion between `L1`–`L10`, and clean Still/Movie/RAW slot isolation. |
 
 ### Verification Status
 - **`r13` core features** (SD Fast-Boot, XPan, `NN`/`RA` 3-layer ISP, colored banners, dynamic `/LUTS/*.cube`, Movie & RAW Conversion cross-conversion, clean `.RAF` RAW): **hardware-verified on X-E4**.
 - **`r14` EN/ZH language description switcher** (via `LANG_ID_VA = 0x01A6_D634`): **offline Unicorn-verified**, pending real-camera language-switch confirmation.
-- **Local `r15` workspace changes** (UTF-8 Chinese `TITLE`, always-prefer-`TITLE`, `DESCRIPTION` line, optimally fitted 16³ LUTs, `deploy_sd.py`, EXIF `FilmMode` tagging for custom slots, playback FilmMode decode hook + playback custom name/icon badges, **XPan added-aspect persistence guard**, **C1–C7 custom LUT slot memory**): **offline Unicorn-verified only**, pending real-camera verification; checklist in [`docs/HARDWARE_VERIFICATION.md`](docs/HARDWARE_VERIFICATION.md).
+- **Local `r15` workspace changes** (UTF-8 Chinese `TITLE`, always-prefer-`TITLE`, `DESCRIPTION` line, optimally fitted 16³ LUTs, `deploy_sd.py`, EXIF `FilmMode` tagging for custom slots, playback FilmMode decode hook + playback custom name/icon badges, **XPan added-aspect persistence guard**, **C1–C7 custom LUT slot memory**, **Film Simulation Bracketing custom films**): **offline Unicorn-verified only**, pending real-camera verification; checklist in [`docs/HARDWARE_VERIFICATION.md`](docs/HARDWARE_VERIFICATION.md).
 
 ---
 
@@ -72,8 +73,8 @@ Generated outputs:
 - `output/XE4_HYB2_XPAN_FULLISP_XM5_v201_r14/ffboot.bin`
 
 Current output hashes:
-- `ffinit.bin`: `43,584 B`, SHA-256 `a2ec5e3a33c040713852841edb8533a41a6381f5df91dd50a96e2c0db45ab839`
-- `ffboot.bin`: `494,400 B`, SHA-256 `d93c3764bfeba9f207a60f8c85442f587af5b4c1941f71c501e68de80a568724`
+- `ffinit.bin`: `43,584 B`, SHA-256 `46b57783892be4d1292929b339bb479595e6fe434bf35958e11b763c8567e9c6`
+- `ffboot.bin`: `495,544 B`, SHA-256 `636756d73afb8d463ee40082e056baed02b71565407d391796d5ca49f4eb0e83`
 
 ### 4. Prepare `/LUTS` and Deploy to the SD Card
 ```bash
@@ -112,7 +113,7 @@ python -B deploy_sd.py --sd /Volumes/XE4 --eject
 ## Offline Verification
 
 `build.py` runs the full offline verification suite automatically:
-- **19/19 Unicorn ARM32 tests** (`sd_fullisp_v14/tools/test_sd14.py`): menu relocation, GVFF icons, 350×68 banners, right-aligned RAW Conversion UI, independent Still/Movie/RAW state machines, `IN_RAW_DEV_VA` gating, EN/ZH description switching, SD `/LUTS/*.cube` loader (full-path `._*`/`.ub~` filtering, UTF-8 Chinese `TITLE`/`DESCRIPTION` decode, always-prefer-`TITLE`, `DESCRIPTION` line), Slot 3 PrFILE2 exFAT cross-sector directory scan & `01_..10_` short-name prefix ordering, and F-Log/color_en bypass isolation.
+- **19/19 Unicorn ARM32 tests** (`sd_fullisp_v14/tools/test_sd14.py`): menu relocation, GVFF icons, 350×68 banners, right-aligned RAW Conversion UI, independent Still/Movie/RAW state machines, `IN_RAW_DEV_VA` gating, EN/ZH description switching, SD `/LUTS/*.cube` loader (full-path `._*`/`.ub~` filtering, UTF-8 Chinese `TITLE`/`DESCRIPTION` decode, always-prefer-`TITLE`, `DESCRIPTION` line), Slot 3 PrFILE2 exFAT cross-sector directory scan & `01_..10_` short-name prefix ordering, Film Simulation Bracketing (`0x0438`..`0x043a`) custom menu/keys/translation/availability/ctx-routing, and F-Log/color_en bypass isolation.
 - **Native X-M5 ARM64 replay** (`verify_fullisp.py` + `xm5_native.py`): compares color matrices, C/AB tables, and B2 tone curves against X-M5 v1.30.
 - **HYB2 payload CRC & SD loader checks**: validates `ffinit.bin` / `ffboot.bin` layout and ensures `IMG1` and stock parameter banks remain untouched.
 - *(If the legacy baseline `output/XE4_NN_RA_v201/FWUP0026.DAT` is absent, that optional comparison is skipped automatically.)*

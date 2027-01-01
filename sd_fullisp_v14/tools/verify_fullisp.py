@@ -102,6 +102,10 @@ class Replay:
             u.reg_write(r, x)
         u.reg_write(UC_ARM_REG_SP, SP)
         u.reg_write(UC_ARM_REG_LR, RET)
+        if stop != RET:
+            # Unicorn may enter a cached TB at `stop` through a direct block chain and skip the
+            # until-check; dropping that single TB makes mid-function stops deterministic.
+            u.ctl_remove_cache(stop, stop + 4)
         try:
             u.emu_start(va, stop, count=50000)
         except Exception:
@@ -707,6 +711,19 @@ def verify_isp(
         counts["stock_contexts"] += 1
 
     verify_lut_copies(q, slot, counts)
+
+    # Film Simulation Bracketing: ctx film value 25..36 (no CTRL active slot / no SEND_EVENT) maps
+    # directly to LUT slot 1..12 (25/26 donor NN/RA class 10, 27..36 SD class 6 ID_OFF 3..12)
+    u.mem_write(r7.MODE_FLAG_VA, b"\x00")
+    prev_lut_count = word(u.mem_read(CUSTOM_LUT_COUNT_VA, 4))
+    u.mem_write(CUSTOM_LUT_COUNT_VA, struct.pack("<I", 10))
+    for slot_i in range(1, 13):
+        u.mem_write(ACTIVE_STILL_SLOT_VA, struct.pack("<I", 0))
+        q.init(24 + slot_i, ident=slot_i)
+        q.route(slot_i + 1, orig=1)
+        counts["bracket_ctx_slot"] += 1
+    u.mem_write(CUSTOM_LUT_COUNT_VA, struct.pack("<I", prev_lut_count))
+    print("[PASS] Film Sim Bracket ctx film values 25..36 route directly to LUT slots 1..12 (NN/RA/L1..L10)")
     u.ctl_flush_tb()
     native = verify_native(q, s, counts)
     native["expanded_digest"] = verify_modes(q, z, counts, syms)

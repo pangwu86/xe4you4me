@@ -105,6 +105,7 @@ def apply_r7_overlay(
         "sd_kw_tbl_va": meta["sd_kw_tbl_va"],
         "trans_42d_va": meta["trans_42d_va"],
         "trans_67d_va": meta["trans_67d_va"],
+        "trans_438_va": meta["trans_438_va"],
     }
 
     # 1. Append immutable X-M5 donor ISP data to SLOT_A (must stay <= 0x00ec_0000)
@@ -745,6 +746,32 @@ def apply_r7_overlay(
         syms[name] = addr
 
     # 3. IMG5 hwlut_get_count (0x011bf598, 0x20 B) -> 4 + min(CUSTOM_LUT_COUNT, 10)
+    # 3a. Setting availability hook: make film-bracket values 0x438/0x439/0x43a accept custom
+    #     film keys 25..36.  Stock 0x1142e64 only knows stock values, which makes 0x116b6b8 fall
+    #     back to "no default" and never refresh the UI cache 0x1a70598+k (menu mirror 0x1f3adc0).
+    avail_438 = stub5("avail_438", """
+        movw  ip, #0x438
+        cmp   r1, ip
+        beq   av_chk
+        movw  ip, #0x439
+        cmp   r1, ip
+        beq   av_chk
+        movw  ip, #0x43a
+        cmp   r1, ip
+        bne   av_stock
+      av_chk:
+        sub   ip, r2, #25
+        cmp   ip, #11
+        bhi   av_stock
+        mov   r0, #1
+        bx    lr
+      av_stock:
+        push  {fp, lr}
+        add   fp, sp, #4
+        bl    0x01142E64
+        pop   {fp, pc}
+    """)
+    hook5(0x0102_55A8, avail_438, "hook_avail_438", "push {fp, lr}")
     get_count_code = pad_nop(asm(f"""
         {load_imm('r3', CUSTOM_LUT_COUNT_VA)}
         ldr   r0, [r3]
@@ -1113,6 +1140,29 @@ def apply_r7_overlay(
         b 0x1fec148
     """)
     hook6(0x1FEC144, b2_gate, "hook_b2_gate", "push {r4-r8,fp,lr}")
+
+    # 7b. Film Sim Bracketing film-value -> ISP context mapping (IMG6 0x01fffdcc)
+    #     r0 = ctx+0x5a, r1 = film setting value.  Stock jump table maps 25..45 to class 0
+    #     (no LUT path).  Custom film keys 25..36 (NN, RA, L1..L10) map directly to:
+    #       25/26 -> class 10 (donor NN/RA) with ID_OFF 1/2
+    #       27..36 -> class 6 (SD LUT)     with ID_OFF 3..12
+    ctx_film = stub6("ctx_film", f"""
+        sub   ip, r1, #25
+        cmp   ip, #11
+        bhi   cf_stock
+        add   ip, ip, #1
+        strb  ip, [r0, #{ID_OFF - 0x5A:#x}]
+        cmp   ip, #2
+        movls r3, #10
+        movhi r3, #6
+        strb  r3, [r0]
+        bx    lr
+      cf_stock:
+        push  {{fp}}
+        mov   fp, sp
+        b     0x1fffdd4
+    """)
+    hook6(0x01FF_FDCC, ctx_film, "hook_ctx_film", "str fp,[sp,#-4]!")
 
     # 8. Context initializer & mode-aware producer
     initializer = stub6("initialize", f"""
