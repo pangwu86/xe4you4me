@@ -522,6 +522,71 @@ def apply_r7_overlay(
     syms["stage_clamp"] = stage_clamp_va
     syms["base_img_clamp"] = base_img_clamp_va
 
+    # 1h. Playback INFO resolution text prefix: "3:2 6240x4160(26M)" / "65:24 6240x2304(14M)".
+    #     The playback info text provider 0x03aab404 -> 0x03aab1e4 appends "WxH(NM)" to the text
+    #     builder; 0x03aab260 (`mov r5, r1`) is patched (in 7b2) to branch to an IMG6 trampoline
+    #     that branches here to pb_ratio_prefix.  It reads the context aspect byte
+    #     [[0x01a425d0]+0x70] (0=4:3, 1=3:2, 2=16:9, 3=1:1, 4=65:24, 5=5:4), appends the matching
+    #     "<ratio> " string (8-byte stride table below, indexed directly by aspect) to the builder
+    #     via 0x03dd7f18, then resumes the stock formatter at 0x03aab264.
+    buf.extend(bytes((-len(buf)) % 8))
+    pb_ratio_str_va = SLOT_A_BASE + len(buf)
+    ratio_names = ["4:3 ", "3:2 ", "16:9 ", "1:1 ", "65:24 ", "5:4 "]
+    ratio_blob = b"".join(n.encode() + b"\0" + bytes(8 - len(n) - 1) for n in ratio_names)
+    assert len(ratio_blob) == 48, len(ratio_blob)
+    buf.extend(ratio_blob)
+    buf.extend(bytes((-len(buf)) % 8))
+    pb_ratio_prefix_va = SLOT_A_BASE + len(buf)
+    pb_ratio_prefix_code = asm(f"""
+      pb_ratio_prefix:
+        mov    r5, r1
+        movw   r3, #0x25d0
+        movt   r3, #0x1a4
+        ldr    r3, [r3]
+        ldrb   r2, [r3, #0x70]
+        cmp    r2, #5
+        movhi  r2, #1
+        movw   r3, #{pb_ratio_str_va & 0xFFFF}
+        movt   r3, #{pb_ratio_str_va >> 16}
+        add    r1, r3, r2, lsl #3
+        mov    r0, r5
+        movw   ip, #0x7f18
+        movt   ip, #0x3dd
+        blx    ip
+        movw   ip, #0xb264
+        movt   ip, #0x3aa
+        bx     ip
+    """, pb_ratio_prefix_va)
+    buf.extend(pb_ratio_prefix_code)
+    buf.extend(bytes((-len(buf)) % 8))
+
+    # ctx_film (formerly the last 52 B IMG6 stub) moves to SLOT_A so its IMG6 space can host the
+    # 4-byte IMG7->SLOT_A trampoline for pb_ratio_prefix (IMG7 cannot branch to SLOT_A directly).
+    ctx_film_va = SLOT_A_BASE + len(buf)
+    ctx_film_code = asm(f"""
+        sub   ip, r1, #25
+        cmp   ip, #11
+        bhi   cf_stock
+        add   ip, ip, #1
+        strb  ip, [r0, #{ID_OFF - 0x5A:#x}]
+        cmp   ip, #2
+        movls r3, #10
+        movhi r3, #6
+        strb  r3, [r0]
+        bx    lr
+      cf_stock:
+        push  {{fp}}
+        mov   fp, sp
+        b     0x1fffdd4
+    """, ctx_film_va)
+    buf.extend(ctx_film_code)
+    buf.extend(bytes((-len(buf)) % 64))
+    assert SLOT_A_BASE + len(buf) <= r7.SLOT_A_STATIC_CEIL, hex(SLOT_A_BASE + len(buf))
+    assert len(buf) <= r7.SLOT_A_MAX
+    syms["pb_ratio_str"] = pb_ratio_str_va
+    syms["pb_ratio_prefix"] = pb_ratio_prefix_va
+    syms["ctx_film"] = ctx_film_va
+
     # 0. Embed SD /LUTS/*.cube loader in verified zero-filled IMG7 .text cave [0x03dd_81f0, 0x03dd_8f80)
     sd_code, sd_info = scl.assemble_sd_cube_loader(
         meta["menu_meta_va"], meta["sd_lit_va"], meta["sd_lit_offs"], meta["sd_kw_tbl_va"], utf8_va
@@ -1214,23 +1279,19 @@ def apply_r7_overlay(
     #     (no LUT path).  Custom film keys 25..36 (NN, RA, L1..L10) map directly to:
     #       25/26 -> class 10 (donor NN/RA) with ID_OFF 1/2
     #       27..36 -> class 6 (SD LUT)     with ID_OFF 3..12
-    ctx_film = stub6("ctx_film", f"""
-        sub   ip, r1, #25
-        cmp   ip, #11
-        bhi   cf_stock
-        add   ip, ip, #1
-        strb  ip, [r0, #{ID_OFF - 0x5A:#x}]
-        cmp   ip, #2
-        movls r3, #10
-        movhi r3, #6
-        strb  r3, [r0]
-        bx    lr
-      cf_stock:
-        push  {{fp}}
-        mov   fp, sp
-        b     0x1fffdd4
-    """)
-    hook6(0x01FF_FDCC, ctx_film, "hook_ctx_film", "str fp,[sp,#-4]!")
+    hook6(0x01FF_FDCC, ctx_film_va, "hook_ctx_film", "str fp,[sp,#-4]!")
+
+    # 7b2. Playback INFO resolution prefix trampoline (4 B in the IMG6 gap freed by moving
+    #      ctx_film to SLOT_A): IMG7 0x03aab260 (`mov r5, r1` in the resolution formatter) cannot
+    #      branch to SLOT_A directly (>32 MB), so route through IMG6.
+    ratio_tramp = stub6("pb_ratio_tramp", f"b {pb_ratio_prefix_va:#x}")
+    syms["pb_ratio_tramp"] = ratio_tramp
+    pb7 = bytearray(patched[7])
+    pb_off = 0x03AAB260 - B7
+    assert bytes(pb7[pb_off : pb_off + 4]) == asm("mov r5, r1", 0x03AAB260)
+    pb7[pb_off : pb_off + 4] = asm(f"b {ratio_tramp:#x}", 0x03AAB260)
+    patched[7] = bytes(pb7)
+    syms["hook_pb_ratio_prefix"] = 0x03AAB260
 
     # 8. Context initializer & mode-aware producer
     initializer = stub6("initialize", f"""
@@ -1893,16 +1954,11 @@ def apply_r7_overlay(
     for i, site_va in enumerate(r7.RAW_DEV_ENTER_SITES):
         hook6(site_va, raw_dev_enter, f"hook_raw_dev_enter_{i}", "mov r0, #0x9e", True)
 
-    # 13. EXIF FilmMode (0x1401) getter hook: 0x02167ff8 `mov r0, #0x500` -> 12-byte IMG6 veneer
-    #     (last 12 bytes of IMG6_b cave) -> SLOT_A stub.  Must run after all other stub6_b allocations.
-    exif_veneer = stub6_b("exif_film_veneer", f"""
-        movw ip, #{exif_film_va & 0xFFFF}
-        movt ip, #{exif_film_va >> 16}
-        bx   ip
-    """)
+    # 13. EXIF FilmMode (0x1401) getter hook: 0x02167ff8 `mov r0, #0x500` -> SLOT_A stub directly
+    #     (IMG6 0x2167ff8 -> SLOT_A 0xebb680 is ~19.6 MB, inside ARM B +-32 MB range; the old
+    #     12-byte IMG6_b veneer is no longer needed and its space stays free).
     syms["exif_film_hook"] = exif_film_va
-    syms["exif_film_veneer"] = exif_veneer
-    hook6(0x02167FF8, exif_veneer, "hook_exif_filmmode", "mov r0, #0x500")
+    hook6(0x02167FF8, exif_film_va, "hook_exif_filmmode", "mov r0, #0x500")
     # Film Simulation Bracket frames carry the raw custom film key 25..36 in ctx[0x5c4]; hook the
     # getter entry to report the same custom EXIF FilmMode codes as the single-shot slot path.
     hook6(0x02167EBC, exif_film_bracket_va, "hook_exif_filmmode_bracket", "push {r4, r5, fp, lr}")
