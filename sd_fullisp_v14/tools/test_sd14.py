@@ -115,6 +115,9 @@ def verify_all_unicorn(
     uc.mem_map(0x01AF_3000, 0x0000_1000)  # custom-setting manager (cur lib at 0x01AF3DA1)
     uc.mem_map(0x01AF_4000, 0x0001_2000)  # settings flash-image shadow 0x01AF9C00..0x01B06000 (Test 17c)
     uc.mem_map(0x019C_7000, 0x0000_1000)  # last-sealed header copy 0x019C7E6C (Test 17c)
+    uc.mem_map(0x0171_9000, 0x0000_2000)  # base settings image flash cache 0x01719D70 (Test 17c)
+    uc.mem_map(0x01B2_7000, 0x0000_1000)  # aspect snapshot byte 0x01B2720C (Test 17c)
+    uc.mem_map(0x0185_C000, 0x0000_3000)  # records flash image staging 0x0185C2D4.. (Test 17c)
     uc.mem_write(r7.PLAYBACK_STATE_VA, struct.pack("<H", 0x02DF))  # Still mode
     uc.mem_map(0x01B1_0000, 0x0000_5000)  # RAW_DEV_STATE_VA (0x01b1394c)
     uc.mem_map(B1, (len(origs[1]) + 4095) & ~4095); uc.mem_write(B1, origs[1])
@@ -1041,79 +1044,80 @@ def verify_all_unicorn(
     uc.mem_write(0x0113D9B8, saved_body)
     print("  [PASS] Test 17b: C1..C7 library shadow sync (apply/save/copy/clear/self/event/cur=7)")
 
-    # Test 17c: Aspect-ratio persistence guard (0x01278410 hook) — the settings flash-image shadow
-    #   can never carry our non-stock aspect codes (0=4:3, 4=65:24, 5=5:4): base block byte 0x2C0
-    #   (0x1AF9C08+0x2C0, == runtime 0x1A4678C+0x2C8), the seven 0x400 C1..C7 record bytes +0x5F and
-    #   the 0x015FDD30 default record templates are clamped to 2 (16:9) when 0x01278410 seals the
-    #   shadow.  Stock values 1/2/3 and neighbouring bytes stay untouched.
-    assert syms["hook_shape_guard"] == 0x01278410 and syms["shape_guard"] > 0
-    assert syms["hook_shape_guard_b"] == 0x0127B62C
-    assert syms["shape_guard_b"] == syms["shape_guard"] + 12
-    MIRROR_BASE = 0x01AF_9C00
-    m_shape = MIRROR_BASE + 8 + 0x2C0        # 0x1AF9EC8 == 0x1A4678C + 0x2C8 (base/shape byte)
-    m_rec = MIRROR_BASE + 0x7BDC + 0x5F      # 0x1B0183B (record slot 0 shape byte)
-    t_rec = 0x015F_DD30 + 0x5F               # default record templates (copied by 0x0127B6FC)
-    uc.mem_write(MIRROR_BASE, b"\x11" * 7)                       # 8-byte header seed bytes 0..6
-    chk1 = (-0x11 * 7) & 0xFF
-    uc.mem_write(0x019C7E6C, b"\x11" * 7 + bytes([chk1]))        # last-sealed header copy (same, incl CRC)
-    uc.mem_write(MIRROR_BASE + 8, bytes([0x33, 0x11, 0x22, 0x44, 0x55, 0x66, 0x77, 0x88]))
-    uc.mem_write(m_shape - 1, bytes([0x77]))
-    uc.mem_write(m_shape, bytes([4]))                            # 65:24 -> 2
-    uc.mem_write(m_shape + 1, bytes([0x88]))
-    base_rec_vals = [5, 0, 1, 2, 3, 4, 5]
-    for s, v in enumerate(base_rec_vals):
-        uc.mem_write(m_rec - 1 + s * 0x400, bytes([0x66]))
-        uc.mem_write(m_rec + s * 0x400, bytes([v]))
-        uc.mem_write(m_rec + 1 + s * 0x400, bytes([0x99]))
-        uc.mem_write(t_rec + s * 0x400, bytes([v]))
-    # Pass 1: header unchanged -> guard sanitizes, header checksum recomputed, clean return
-    uc.reg_write(UC_ARM_REG_SP, SP); uc.reg_write(UC_ARM_REG_LR, RET)
-    uc.reg_write(UC_ARM_REG_R4, 0xDEADBEEF); uc.reg_write(UC_ARM_REG_R5, 0xCAFEBABE)
-    uc.emu_start(0x01278410, RET, count=5000)
-    assert uc.reg_read(UC_ARM_REG_PC) == RET
-    assert uc.reg_read(UC_ARM_REG_SP) == SP
-    assert uc.reg_read(UC_ARM_REG_R4) == 0xDEADBEEF and uc.reg_read(UC_ARM_REG_R5) == 0xCAFEBABE
-    assert bytes(uc.mem_read(m_shape, 1)) == b"\x02"
-    assert bytes(uc.mem_read(m_shape - 1, 1)) == b"\x77" and bytes(uc.mem_read(m_shape + 1, 1)) == b"\x88"
-    fixed = [2, 2, 1, 2, 3, 2, 2]
-    for s, v in enumerate(fixed):
-        assert bytes(uc.mem_read(m_rec + s * 0x400, 1)) == bytes([v]), s
-        assert bytes(uc.mem_read(m_rec - 1 + s * 0x400, 1)) == b"\x66"
-        assert bytes(uc.mem_read(m_rec + 1 + s * 0x400, 1)) == b"\x99"
-        assert bytes(uc.mem_read(t_rec + s * 0x400, 1)) == bytes([v]), ("tpl", s)
-    # header checksum byte (shadow+7) == -(sum of header bytes 0..6) & 0xFF; block payload intact
-    seed = bytes(uc.mem_read(MIRROR_BASE, 7))
-    assert bytes(uc.mem_read(MIRROR_BASE + 7, 1)) == bytes([(-sum(seed)) & 0xFF])
-    assert bytes(uc.mem_read(MIRROR_BASE + 8, 8)) == bytes([0x33, 0x11, 0x22, 0x44, 0x55, 0x66, 0x77, 0x88])
-    # Pass 2: header changed -> change-notify path (0x0127848c bl 0x011f5fd8) is reached; stop there
-    uc.mem_write(MIRROR_BASE, b"\x22" * 7)
-    uc.mem_write(m_shape, b"\x04")
-    uc.mem_write(m_rec + 2 * 0x400, b"\x00")
+    # Test 17c: Aspect 0/4/5 runtime keep + flash-image-only clamp (r16):
+    #   Runtime keeps 4:3/65:24/5:4 (aspect codes 0/4/5); the old RAM-shadow seal hooks are gone
+    #   and only the staged flash-image copies are clamped to 2 (16:9), so stock boot never sees
+    #   a non-stock aspect code while the camera itself really shoots 4:3 / 5:4 / 65:24.
+    assert "hook_shape_guard" not in syms and "hook_shape_guard_b" not in syms
+    assert bytes(uc.mem_read(0x01278410, 4)) == origs[5][0x01278410 - B5 : 0x01278414 - B5]
+    assert bytes(uc.mem_read(0x0127B62C, 4)) == origs[5][0x0127B62C - B5 : 0x0127B630 - B5]
+    # [a] seal (0x01278410) no longer rewrites runtime shadow aspect bytes 0/4/5
+    RAMM = 0x01AF_9C00
+    uc.mem_write(RAMM + 8 + 0x2C0, bytes([4, 5, 0]))
+    uc.mem_write(RAMM + 0x7BDC + 0x5F, bytes([4, 5, 0]))
     uc.reg_write(UC_ARM_REG_SP, SP); uc.reg_write(UC_ARM_REG_LR, RET)
     uc.emu_start(0x01278410, 0x0127848C, count=5000)
-    assert uc.reg_read(UC_ARM_REG_PC) == 0x0127848C
-    assert bytes(uc.mem_read(m_shape, 1)) == b"\x02"
-    assert bytes(uc.mem_read(m_rec + 2 * 0x400, 1)) == b"\x02"
-    chk2 = (-0x22 * 7) & 0xFF
-    assert bytes(uc.mem_read(0x019C7E6C, 8)) == b"\x22" * 7 + bytes([chk2])  # last-seen header updated
-    # Pass 3: idempotent all-stock pass (header matches) leaves everything intact
-    uc.mem_write(m_shape, b"\x02")
+    assert bytes(uc.mem_read(RAMM + 8 + 0x2C0, 3)) == bytes([4, 5, 0])
+    assert bytes(uc.mem_read(RAMM + 0x7BDC + 0x5F, 3)) == bytes([4, 5, 0])
+    # [b] 0x219 normalizers accept 0..5, reject >5 -> 0
+    assert syms["norm219_b"] == syms["norm219"] + 12 and syms["snap219"] == syms["norm219"] + 24
+    for st, back in ((syms["norm219"], 0x01278600), (syms["norm219_b"], 0x0127B7BC)):
+        for v, exp in ((0, 0), (1, 1), (2, 2), (3, 3), (4, 4), (5, 5), (6, 0), (0xFF, 0)):
+            uc.reg_write(UC_ARM_REG_R0, v)
+            uc.ctl_remove_cache(back, back + 4)
+            uc.emu_start(st, back, count=200)
+            assert uc.reg_read(UC_ARM_REG_PC) == back and uc.reg_read(UC_ARM_REG_R0) == exp, (hex(st), v)
+    # [c] snapshot byte 0x01B27188+0x84 -> setting value keeps 0..5
+    for v, exp in ((0, 0), (1, 1), (2, 2), (3, 3), (4, 4), (5, 5), (6, 0), (0x80, 0)):
+        uc.mem_write(0x01B2_720C, bytes([v]))
+        uc.reg_write(UC_ARM_REG_SP, SP); uc.reg_write(UC_ARM_REG_LR, RET)
+        uc.emu_start(syms["snap219"], RET, count=200)
+        assert uc.reg_read(UC_ARM_REG_PC) == RET and uc.reg_read(UC_ARM_REG_R0) == exp, v
+    # [d] staged records clamp (hook bl at 0x0127B650): 0/4/5 -> 2, 1/2/3 kept, neighbours and
+    #     the runtime shadow records untouched; function's clobbered `mov r2, #0x32` restored
+    STG = 0x0185_C3D8
+    src_vals = [0, 1, 2, 3, 4, 5, 9]
+    uc.mem_write(STG, bytes([0xAA]) * 0x1C00)
+    uc.mem_write(0x01B0_17DC, bytes([0x55]) * 0x1C00)   # runtime shadow records must stay untouched
+    for k, v in enumerate(src_vals):
+        uc.mem_write(STG + k * 0x400 + 0x5F, bytes([v]))
+        uc.mem_write(0x01B0_17DC + k * 0x400 + 0x5F, bytes([v]))
+    uc.reg_write(UC_ARM_REG_R4, STG); uc.reg_write(UC_ARM_REG_R5, 0x01B0_17DC)
+    uc.reg_write(UC_ARM_REG_R2, 0xDEAD)
     uc.reg_write(UC_ARM_REG_SP, SP); uc.reg_write(UC_ARM_REG_LR, RET)
-    uc.emu_start(0x01278410, RET, count=5000)
-    assert uc.reg_read(UC_ARM_REG_PC) == RET
-    assert bytes(uc.mem_read(m_shape, 1)) == b"\x02"
-    assert bytes(uc.mem_read(m_rec + 3 * 0x400, 1)) == b"\x02"
-    # Pass 4: second choke point 0x0127B62C (shadow records -> flash cache, before flash write):
-    #   its hook entry must sanitize again and resume at 0x0127B630 (function body after prologue).
-    uc.mem_write(m_shape, b"\x04")
-    uc.mem_write(m_rec, b"\x05")
+    uc.emu_start(syms["stage_clamp"], RET, count=2000)
+    assert uc.reg_read(UC_ARM_REG_PC) == RET and uc.reg_read(UC_ARM_REG_R2) == 0x32
+    assert uc.reg_read(UC_ARM_REG_R4) == STG and uc.reg_read(UC_ARM_REG_R5) == 0x01B0_17DC
+    assert [uc.mem_read(STG + k * 0x400 + 0x5F, 1)[0] for k in range(7)] == [2, 1, 2, 3, 2, 2, 2]
+    assert [uc.mem_read(0x01B0_17DC + k * 0x400 + 0x5F, 1)[0] for k in range(7)] == src_vals
+    assert uc.mem_read(STG + 0x5E, 1) == b"\xAA" and uc.mem_read(STG + 0x60, 1) == b"\xAA"
+    # [e] base settings flash image (0x011F8F60 hook): works on a clamped stack copy (+0x2C0),
+    #     never mutates the runtime shadow source 0x01AF9C08
+    SRC = 0x01AF_9C08
+    shadow = bytes((i * 7 + 3) & 0xFF for i in range(0x600))
+    shadow = shadow[:0x2C0] + bytes([4]) + shadow[0x2C1:]
+    uc.mem_write(SRC, shadow)
+    uc.mem_write(0x0171_9D70, struct.pack("<I", 0x1357))
+    uc.mem_write(0x0171_9D78, bytes([0xFF]) * 0x600)     # cache differs -> must write clamped copy
+    uc.reg_write(UC_ARM_REG_R0, SRC)
     uc.reg_write(UC_ARM_REG_SP, SP); uc.reg_write(UC_ARM_REG_LR, RET)
-    uc.emu_start(0x0127B62C, 0x0127B630, count=2000)
-    assert uc.reg_read(UC_ARM_REG_PC) == 0x0127B630
-    assert bytes(uc.mem_read(m_shape, 1)) == b"\x02"
-    assert bytes(uc.mem_read(m_rec, 1)) == b"\x02"
-    uc.reg_write(UC_ARM_REG_SP, SP)
-    print("  [PASS] Test 17c: aspect persistence guard clamps 0/4/5 -> 2 (16:9) in shadow/templates pre-notify")
+    uc.ctl_remove_cache(0x0127_6718, 0x0127_6718 + 4)
+    uc.emu_start(0x011F_8F60, 0x0127_6718, count=200000)
+    assert uc.reg_read(UC_ARM_REG_PC) == 0x0127_6718, hex(uc.reg_read(UC_ARM_REG_PC))
+    buf_va = uc.reg_read(UC_ARM_REG_R2)
+    assert uc.reg_read(UC_ARM_REG_R0) == 0x1357 and uc.reg_read(UC_ARM_REG_R1) == 0
+    assert buf_va != SRC and uc.mem_read(buf_va + 0x2C0, 1) == b"\x02"
+    assert bytes(uc.mem_read(buf_va, 0x2C0)) == shadow[:0x2C0]
+    assert bytes(uc.mem_read(buf_va + 0x2C1, 0x33F)) == shadow[0x2C1:0x600]
+    assert uc.mem_read(SRC + 0x2C0, 1) == b"\x04"       # runtime source untouched
+    # equal-to-cache path returns 0 without writing
+    clamped = shadow[:0x2C0] + bytes([2]) + shadow[0x2C1:]
+    uc.mem_write(0x0171_9D78, clamped)
+    uc.reg_write(UC_ARM_REG_R0, SRC)
+    uc.reg_write(UC_ARM_REG_SP, SP); uc.reg_write(UC_ARM_REG_LR, RET)
+    uc.emu_start(0x011F_8F60, RET, count=200000)
+    assert uc.reg_read(UC_ARM_REG_PC) == RET and uc.reg_read(UC_ARM_REG_R0) == 0
+    print("  [PASS] Test 17c: aspect 0/4/5 kept at runtime; flash images (records staging + 0x5F0 base copy) clamped to 2")
 
     # Test 18: On-camera SD /LUTS/*.cube dynamic loader (retry, empty, 5 mixed <=2 LSB, 12-file cap at 10)
     uc.mem_write(scl.FS_TASK_TID_VA, b"\x07")

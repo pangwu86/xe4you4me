@@ -421,75 +421,133 @@ def apply_r7_overlay(
     assert len(buf) <= r7.SLOT_A_MAX
     syms["iset_event"] = set_event_va
 
-    # 1g. Aspect-ratio persistence guard (stock-safe flash image).
-    #     The XPan build adds three non-stock aspect codes (0 = 4:3, 5 = 5:4, 4 = 65:24) to the
-    #     base image-setting block (0x01A4678C + 0x2C8 -> shadow 0x01AF9C00 + 0x2C8 = 0x01AF9EC8)
-    #     and to each of the seven C1..C7 record blocks (shadow 0x01AF9C00 + 0x7BDC + slot*0x400
-    #     + 0x5F; live source 0x01A4678C + 0x7BDC + slot*0x400).  Stock firmware only understands
-    #     aspect values 1/2/3 (3:2 / 16:9 / 1:1); persisting 0/4/5 freezes the next stock boot.
-    #     Every flash-image update stages into the RAM shadow at 0x01AF9C00 and is sealed by
-    #     0x01278410 (header CRC + change notify; called right after each 0x01278A0C field copy),
-    #     and 0x0127B62C copies the shadow records into the flash cache before the actual write.
-    #     Hook BOTH: any aspect byte outside {1,2,3} becomes 2 (16:9), in the shadow base byte,
-    #     the seven shadow records and the 0x015FDD30 default record templates (copied verbatim
-    #     into the shadow by 0x0127B6FC on restore).  Result: powering off on 4:3 / 5:4 / 65:24
-    #     is safe; the next boot (SD or stock) is 16:9.
-    MIRROR_BASE = 0x01AF_9C00
-    MIRROR_SHAPE_VA = MIRROR_BASE + 8 + 0x2C0            # base aspect byte in the 0x7AD4 block
-    MIRROR_REC_SHAPE_VA = MIRROR_BASE + 0x7BDC + 0x5F    # slot 0 record aspect byte
-    TPL_REC_SHAPE_VA = 0x015F_DD30 + 0x5F                # default record templates (copied by 0x0127B6FC)
+    # 1g. Aspect ratios 0 (4:3) / 4 (65:24 XPan) / 5 (5:4): keep them alive at RUNTIME, clamp
+    #     only the FLASH IMAGES (stock firmware only understands 1/2/3 = 3:2/16:9/1:1 and
+    #     freezes on boot if 0/4/5 is persisted).
+    #     Runtime: the three 0x219 (aspect) normalizers only accepted 1/2/3 and collapsed 0/4/5
+    #     to 0/2/16:9, so the camera really ran in 16:9; the old seal/staging hooks also rewrote
+    #     the RAM shadow itself.  They are gone; instead 0..5 pass through:
+    #       - 0x012785E8 (shadow base rebuild, 0x219 -> shadow 0x01AF9C00+0x2C8)
+    #       - 0x0127B7A4 (record rebuild,    0x219 -> records +0x5F)
+    #       - 0x010B2E68 (snapshot byte 0x01B27188+0x84 -> setting value)
+    #     Flash safety, on the staged copies only (RAM shadow untouched):
+    #       - 0x0127B62C copies the 7 shadow records to the flash image 0x0185C2D4+0x104; its
+    #         post-memcpy instruction 0x0127B650 is hooked (bl -> stage_clamp) to clamp each
+    #         staged record byte +0x5F to 2 when it is not 1/2/3.
+    #       - 0x011F8F60 compares/writes the 0x5F0-byte base settings image (from shadow base
+    #         0x01AF9C08, aspect at +0x2C0); its entry is hooked to run on a stack copy whose
+    #         +0x2C0 is clamped to 2 when not 1/2/3, then compares/writes that copy.
     buf.extend(bytes((-len(buf)) % 8))
-    shape_guard_va = SLOT_A_BASE + len(buf)
-    shape_guard_code = asm(f"""
-      sg_guard:
-        push   {{r4, r5, fp, lr}}
-        bl     sg_fix_all
-        b      {0x01278410 + 4:#x}
-      sg_guard_b:
-        push   {{r4, r5, fp, lr}}
-        bl     sg_fix_all
-        b      {0x0127B62C + 4:#x}
-      sg_fix_all:
-        push   {{r4, r5, r6, lr}}
-        {load_imm('r4', MIRROR_SHAPE_VA)}
-        bl     sg_fix
-        {load_imm('r4', MIRROR_REC_SHAPE_VA)}
-        {load_imm('r5', MIRROR_REC_SHAPE_VA + 7 * 0x400)}
-      sg_loop:
-        bl     sg_fix
-        add    r4, r4, #0x400
-        cmp    r4, r5
-        bne    sg_loop
-        {load_imm('r4', TPL_REC_SHAPE_VA)}
-        {load_imm('r5', TPL_REC_SHAPE_VA + 7 * 0x400)}
-      sg_tpl:
-        bl     sg_fix
-        add    r4, r4, #0x400
-        cmp    r4, r5
-        bne    sg_tpl
-        pop    {{r4, r5, r6, pc}}
-      sg_fix:
-        ldrb   ip, [r4]
-        cmp    ip, #1
-        bxeq   lr
-        cmp    ip, #2
-        bxeq   lr
-        cmp    ip, #3
-        bxeq   lr
-        mov    ip, #2
-        strb   ip, [r4]
+
+    norm219_va = SLOT_A_BASE + len(buf)
+    code = asm(f"""
+      norm219:
+        cmp    r0, #5
+        movhi  r0, #0
+        b      0x01278600
+      norm219_b:
+        cmp    r0, #5
+        movhi  r0, #0
+        b      0x0127B7BC
+      snap219:
+        movw   r3, #0x7188
+        movt   r3, #0x1b2
+        ldrb   r0, [r3, #0x84]
+        cmp    r0, #5
+        movhi  r0, #0
         bx     lr
-    """, shape_guard_va)
-    buf.extend(shape_guard_code)
-    shape_guard_b_va = shape_guard_va + 12               # second entry: push/bl/b (3 words)
-    assert bytes(buf[shape_guard_b_va - SLOT_A_BASE : shape_guard_b_va - SLOT_A_BASE + 4]) == asm(
-        "push {r4, r5, fp, lr}", shape_guard_b_va
-    )
+    """, norm219_va)
+    buf.extend(code)
+    norm219_b_va = norm219_va + 12
+    snap219_va = norm219_va + 24
+
+    stage_clamp_va = SLOT_A_BASE + len(buf)
+    code = asm(f"""
+      stage_clamp:
+        push   {{r0, r1, r3, lr}}
+        mov    r0, r4
+        mov    r1, #7
+      sc_loop:
+        ldrb   r3, [r0, #0x5f]
+        cmp    r3, #1
+        beq    sc_ok
+        cmp    r3, #2
+        beq    sc_ok
+        cmp    r3, #3
+        beq    sc_ok
+        mov    r3, #2
+        strb   r3, [r0, #0x5f]
+      sc_ok:
+        add    r0, r0, #0x400
+        subs   r1, r1, #1
+        bne    sc_loop
+        pop    {{r0, r1, r3, lr}}
+        mov    r2, #0x32
+        bx     lr
+    """, stage_clamp_va)
+    buf.extend(code)
+
+    buf.extend(bytes((-len(buf)) % 8))
+    base_save_va = SLOT_A_BASE + len(buf)
+    code = asm(f"""
+      base_save:
+        push   {{r4, r5, r6, r7, fp, lr}}
+        mov    r6, r0
+        sub    sp, sp, #0x600
+        mov    r1, r6
+        mov    r0, sp
+        movw   r2, #0x600
+        bl     0x0128C2CC
+        ldrb   r3, [sp, #0x2c0]
+        cmp    r3, #1
+        beq    bs_ok
+        cmp    r3, #2
+        beq    bs_ok
+        cmp    r3, #3
+        beq    bs_ok
+        mov    r3, #2
+        strb   r3, [sp, #0x2c0]
+      bs_ok:
+        movw   r3, #0x9d78
+        movt   r3, #0x171
+        ldrb   r2, [r3, #2]
+        ldrb   r3, [sp, #2]
+        cmp    r2, r3
+        bne    bs_write
+        movw   r1, #0x9d7a
+        movt   r1, #0x171
+        add    r3, sp, #2
+        add    r4, sp, #0x5f0
+        add    r4, r4, #0xe
+      bs_cmp:
+        ldrb   lr, [r1, #1]!
+        ldrb   ip, [r3, #1]!
+        cmp    lr, ip
+        bne    bs_write
+        cmp    r3, r4
+        bne    bs_cmp
+        b      bs_done
+      bs_write:
+        movw   r3, #0x9d70
+        movt   r3, #0x171
+        ldr    r0, [r3]
+        mov    r2, sp
+        mov    r1, #0
+        bl     0x01276718
+      bs_done:
+        add    sp, sp, #0x600
+        mov    r0, #0
+        pop    {{r4, r5, r6, r7, fp, pc}}
+    """, base_save_va)
+    buf.extend(code)
     buf.extend(bytes((-len(buf)) % 64))
     assert SLOT_A_BASE + len(buf) <= r7.SLOT_A_STATIC_CEIL, hex(SLOT_A_BASE + len(buf))
     assert len(buf) <= r7.SLOT_A_MAX
-    syms["shape_guard"] = shape_guard_va
-    syms["shape_guard_b"] = shape_guard_b_va
+    syms["norm219"] = norm219_va
+    syms["norm219_b"] = norm219_b_va
+    syms["snap219"] = snap219_va
+    syms["stage_clamp"] = stage_clamp_va
+    syms["base_save"] = base_save_va
 
     # 0. Embed SD /LUTS/*.cube loader in verified zero-filled IMG7 .text cave [0x03dd_81f0, 0x03dd_8f80)
     sd_code, sd_info = scl.assemble_sd_cube_loader(
@@ -929,10 +987,14 @@ def apply_r7_overlay(
     #     so C1..C7 carry their custom LUT slot selection in the record-block shadow.
     hook5(0x0113D9B4, rec_sync_va, "hook_rec_sync", "push {r4, r5, r6, r7, r8, sb, sl, fp, lr}")
 
-    # 5c. Hook the settings-shadow header checksum (0x01278410) so the flash image never stores
-    #     our non-stock aspect values (0/4/5); see 1g.
-    hook5(0x01278410, shape_guard_va, "hook_shape_guard", "push {r4, r5, fp, lr}")
-    hook5(0x0127B62C, shape_guard_b_va, "hook_shape_guard_b", "push {r4, r5, fp, lr}")
+    # 5c. Aspect 0/4/5: runtime normalizers pass 0..5 through (was 1/2/3 only) and the two
+    #     flash-image writers clamp the staged copies to 2 (16:9); see 1g.  The old RAM-shadow
+    #     seal hooks (0x01278410 / 0x0127B62C entry) are intentionally NOT installed anymore.
+    hook5(0x012785E8, norm219_va, "hook_norm219", "cmp r0, #2")
+    hook5(0x0127B7A4, norm219_b_va, "hook_norm219_b", "cmp r0, #2")
+    hook5(0x010B2E68, snap219_va, "hook_snap219", "str fp, [sp, #-4]!")
+    hook5(0x0127B650, stage_clamp_va, "hook_stage_clamp", "mov r2, #0x32", link=True)
+    hook5(0x011F8F60, base_save_va, "hook_base_save", "push {r4, r5, fp, lr}")
 
     # 6. Shared IMG6 helpers (get_active_slot, call_maybe_load_sd, subst_slot)
     #    Playback/RAW Conversion detection uses explicit IN_RAW_DEV_VA (0x00e8_7fe0),
