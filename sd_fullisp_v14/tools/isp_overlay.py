@@ -438,9 +438,13 @@ def apply_r7_overlay(
     #       - 0x0127B62C copies the 7 shadow records to the flash image 0x0185C2D4+0x104; its
     #         post-memcpy instruction 0x0127B650 is hooked (bl -> stage_clamp) to clamp each
     #         staged record byte +0x5F to 2 when it is not 1/2/3.
-    #       - 0x011F8F60 compares/writes the 0x5F0-byte base settings image (from shadow base
-    #         0x01AF9C08, aspect at +0x2C0); its entry is hooked to run on a stack copy whose
-    #         +0x2C0 is clamped to 2 when not 1/2/3, then compares/writes that copy.
+    #       - 0x0127832C builds the 0x8000-byte base settings flash image at 0x0184C2CC from
+    #         shadow base 0x01AF9C08 (image +0x104..+0x7BD8 = the 0x7AD4 base block, so the
+    #         aspect byte shadow +0x2C0 sits at image +0x3C4), diffs it against the flash
+    #         cache and writes it.  Right after the 0x7AD4 memcpy, 0x01278358 (`sub r4,r4,#4`)
+    #         is hooked (bl -> base_img_clamp) to clamp image +0x3C4 to 2 when not 1/2/3.
+    #         (r17 fix: the r16 hook on 0x011F8F60 targeted the unrelated 0x600-byte buffer
+    #         0x01B40796, so 4/5 still reached flash and the next stock boot froze.)
     buf.extend(bytes((-len(buf)) % 8))
 
     norm219_va = SLOT_A_BASE + len(buf)
@@ -492,57 +496,22 @@ def apply_r7_overlay(
     buf.extend(code)
 
     buf.extend(bytes((-len(buf)) % 8))
-    base_save_va = SLOT_A_BASE + len(buf)
+    base_img_clamp_va = SLOT_A_BASE + len(buf)
     code = asm(f"""
-      base_save:
-        push   {{r4, r5, r6, r7, fp, lr}}
-        mov    r6, r0
-        sub    sp, sp, #0x600
-        mov    r1, r6
-        mov    r0, sp
-        movw   r2, #0x600
-        bl     0x0128C2CC
-        ldrb   r3, [sp, #0x2c0]
+      base_img_clamp:
+        sub    r4, r4, #4
+        ldrb   r3, [r4, #0x3c4]
         cmp    r3, #1
-        beq    bs_ok
+        beq    bic_ok
         cmp    r3, #2
-        beq    bs_ok
+        beq    bic_ok
         cmp    r3, #3
-        beq    bs_ok
+        beq    bic_ok
         mov    r3, #2
-        strb   r3, [sp, #0x2c0]
-      bs_ok:
-        movw   r3, #0x9d78
-        movt   r3, #0x171
-        ldrb   r2, [r3, #2]
-        ldrb   r3, [sp, #2]
-        cmp    r2, r3
-        bne    bs_write
-        movw   r1, #0x9d7a
-        movt   r1, #0x171
-        add    r3, sp, #2
-        add    r4, sp, #0x5f0
-        add    r4, r4, #0xe
-      bs_cmp:
-        ldrb   lr, [r1, #1]!
-        ldrb   ip, [r3, #1]!
-        cmp    lr, ip
-        bne    bs_write
-        cmp    r3, r4
-        bne    bs_cmp
-        b      bs_done
-      bs_write:
-        movw   r3, #0x9d70
-        movt   r3, #0x171
-        ldr    r0, [r3]
-        mov    r2, sp
-        mov    r1, #0
-        bl     0x01276718
-      bs_done:
-        add    sp, sp, #0x600
-        mov    r0, #0
-        pop    {{r4, r5, r6, r7, fp, pc}}
-    """, base_save_va)
+        strb   r3, [r4, #0x3c4]
+      bic_ok:
+        bx     lr
+    """, base_img_clamp_va)
     buf.extend(code)
     buf.extend(bytes((-len(buf)) % 64))
     assert SLOT_A_BASE + len(buf) <= r7.SLOT_A_STATIC_CEIL, hex(SLOT_A_BASE + len(buf))
@@ -551,7 +520,7 @@ def apply_r7_overlay(
     syms["norm219_b"] = norm219_b_va
     syms["snap219"] = snap219_va
     syms["stage_clamp"] = stage_clamp_va
-    syms["base_save"] = base_save_va
+    syms["base_img_clamp"] = base_img_clamp_va
 
     # 0. Embed SD /LUTS/*.cube loader in verified zero-filled IMG7 .text cave [0x03dd_81f0, 0x03dd_8f80)
     sd_code, sd_info = scl.assemble_sd_cube_loader(
@@ -998,7 +967,7 @@ def apply_r7_overlay(
     hook5(0x0127B7A4, norm219_b_va, "hook_norm219_b", "cmp r0, #2")
     hook5(0x010B2E68, snap219_va, "hook_snap219", "str fp, [sp, #-4]!")
     hook5(0x0127B650, stage_clamp_va, "hook_stage_clamp", "mov r2, #0x32", link=True)
-    hook5(0x011F8F60, base_save_va, "hook_base_save", "push {r4, r5, fp, lr}")
+    hook5(0x01278358, base_img_clamp_va, "hook_base_img_clamp", "sub r4, r4, #4", link=True)
 
     # 6. Shared IMG6 helpers (get_active_slot, call_maybe_load_sd, subst_slot)
     #    Playback/RAW Conversion detection uses explicit IN_RAW_DEV_VA (0x00e8_7fe0),

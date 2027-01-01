@@ -118,6 +118,7 @@ def verify_all_unicorn(
     uc.mem_map(0x0171_9000, 0x0000_2000)  # base settings image flash cache 0x01719D70 (Test 17c)
     uc.mem_map(0x01B2_7000, 0x0000_1000)  # aspect snapshot byte 0x01B2720C (Test 17c)
     uc.mem_map(0x0185_C000, 0x0000_3000)  # records flash image staging 0x0185C2D4.. (Test 17c)
+    uc.mem_map(0x0184_C000, 0x0000_2000)  # base settings flash image 0x0184C2CC.. (Test 17c)
     uc.mem_write(r7.PLAYBACK_STATE_VA, struct.pack("<H", 0x02DF))  # Still mode
     uc.mem_map(0x01B1_0000, 0x0000_5000)  # RAW_DEV_STATE_VA (0x01b1394c)
     uc.mem_map(B1, (len(origs[1]) + 4095) & ~4095); uc.mem_write(B1, origs[1])
@@ -1091,33 +1092,31 @@ def verify_all_unicorn(
     assert [uc.mem_read(STG + k * 0x400 + 0x5F, 1)[0] for k in range(7)] == [2, 1, 2, 3, 2, 2, 2]
     assert [uc.mem_read(0x01B0_17DC + k * 0x400 + 0x5F, 1)[0] for k in range(7)] == src_vals
     assert uc.mem_read(STG + 0x5E, 1) == b"\xAA" and uc.mem_read(STG + 0x60, 1) == b"\xAA"
-    # [e] base settings flash image (0x011F8F60 hook): works on a clamped stack copy (+0x2C0),
-    #     never mutates the runtime shadow source 0x01AF9C08
-    SRC = 0x01AF_9C08
-    shadow = bytes((i * 7 + 3) & 0xFF for i in range(0x600))
-    shadow = shadow[:0x2C0] + bytes([4]) + shadow[0x2C1:]
-    uc.mem_write(SRC, shadow)
-    uc.mem_write(0x0171_9D70, struct.pack("<I", 0x1357))
-    uc.mem_write(0x0171_9D78, bytes([0xFF]) * 0x600)     # cache differs -> must write clamped copy
-    uc.reg_write(UC_ARM_REG_R0, SRC)
+    # [e] base settings flash image builder (0x0127832C): right after its 0x7AD4 base-block
+    #     memcpy into 0x0184C2CC+0x104, 0x01278358 is hooked (bl -> base_img_clamp) to clamp
+    #     image offset 0x104+0x2C0 = 0x3C4 (shadow base 0x01AF9C08+0x2C0) to 2 when not 1/2/3.
+    #     The runtime shadow source is never modified.
+    assert syms["hook_base_img_clamp"] == 0x01278358
+    IMG = 0x0184_C2CC
+    for v, exp in ((0, 2), (1, 1), (2, 2), (3, 3), (4, 2), (5, 2)):
+        uc.mem_write(IMG + 0x3C3, bytes([0x77]))
+        uc.mem_write(IMG + 0x3C4, bytes([v]))
+        uc.mem_write(IMG + 0x3C5, bytes([0x88]))
+        uc.reg_write(UC_ARM_REG_R4, IMG + 4)          # stub receives r4 = 0x184C2D0 (before sub 4)
+        uc.reg_write(UC_ARM_REG_SP, SP); uc.reg_write(UC_ARM_REG_LR, RET)
+        uc.emu_start(syms["base_img_clamp"], RET, count=200)
+        assert uc.reg_read(UC_ARM_REG_PC) == RET and uc.reg_read(UC_ARM_REG_R4) == IMG
+        assert uc.mem_read(IMG + 0x3C4, 1) == bytes([exp]), v
+        assert uc.mem_read(IMG + 0x3C3, 1) == b"\x77" and uc.mem_read(IMG + 0x3C5, 1) == b"\x88"
+    # runtime shadow base aspect (source fed to 0x0127832C) stays 4
+    uc.mem_write(0x01AF_9C08 + 0x2C0, bytes([4]))
+    uc.mem_write(IMG + 0x3C4, bytes([4]))
+    uc.reg_write(UC_ARM_REG_R4, IMG + 4)
     uc.reg_write(UC_ARM_REG_SP, SP); uc.reg_write(UC_ARM_REG_LR, RET)
-    uc.ctl_remove_cache(0x0127_6718, 0x0127_6718 + 4)
-    uc.emu_start(0x011F_8F60, 0x0127_6718, count=200000)
-    assert uc.reg_read(UC_ARM_REG_PC) == 0x0127_6718, hex(uc.reg_read(UC_ARM_REG_PC))
-    buf_va = uc.reg_read(UC_ARM_REG_R2)
-    assert uc.reg_read(UC_ARM_REG_R0) == 0x1357 and uc.reg_read(UC_ARM_REG_R1) == 0
-    assert buf_va != SRC and uc.mem_read(buf_va + 0x2C0, 1) == b"\x02"
-    assert bytes(uc.mem_read(buf_va, 0x2C0)) == shadow[:0x2C0]
-    assert bytes(uc.mem_read(buf_va + 0x2C1, 0x33F)) == shadow[0x2C1:0x600]
-    assert uc.mem_read(SRC + 0x2C0, 1) == b"\x04"       # runtime source untouched
-    # equal-to-cache path returns 0 without writing
-    clamped = shadow[:0x2C0] + bytes([2]) + shadow[0x2C1:]
-    uc.mem_write(0x0171_9D78, clamped)
-    uc.reg_write(UC_ARM_REG_R0, SRC)
-    uc.reg_write(UC_ARM_REG_SP, SP); uc.reg_write(UC_ARM_REG_LR, RET)
-    uc.emu_start(0x011F_8F60, RET, count=200000)
-    assert uc.reg_read(UC_ARM_REG_PC) == RET and uc.reg_read(UC_ARM_REG_R0) == 0
-    print("  [PASS] Test 17c: aspect 0/4/5 kept at runtime; flash images (records staging + 0x5F0 base copy) clamped to 2")
+    uc.emu_start(syms["base_img_clamp"], RET, count=200)
+    assert uc.mem_read(0x01AF_9C08 + 0x2C0, 1) == b"\x04"
+    assert uc.mem_read(IMG + 0x3C4, 1) == b"\x02"
+    print("  [PASS] Test 17c: aspect 0/4/5 kept at runtime; flash images (records staging + 0x184C2CC base image +0x3C4) clamped to 2")
 
     # Test 18: On-camera SD /LUTS/*.cube dynamic loader (retry, empty, 5 mixed <=2 LSB, 12-file cap at 10)
     uc.mem_write(scl.FS_TASK_TID_VA, b"\x07")
