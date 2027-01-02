@@ -39,7 +39,7 @@ HYB2_READY_FLAG = hyb2.HYB2_READY_FLAG
 HYB2_MAGIC = hyb2.HYB2_MAGIC
 HYB2_HDR_SIZE = hyb2.HYB2_HDR_SIZE
 
-# Runtime control block (36 B, zeroed at boot by hyb2_verify_patch)
+# Runtime control block (40 B, zeroed at boot by hyb2_verify_patch)
 CTRL_BASE_VA         = 0x00E8_7FC0
 ACTIVE_STILL_SLOT_VA = 0x00E8_7FC0  # 0=stock, 1=NN, 2=RA, 3..2+N=SD .cube LUT 0..N-1
 ACTIVE_MOVIE_SLOT_VA = 0x00E8_7FC4  # independent active slot for Movie 0x0430
@@ -50,7 +50,8 @@ SD_CB_DONE_VA        = 0x00E8_7FD4  # FindFirst/FindNext callback done flag
 SD_CB_STATUS_VA      = 0x00E8_7FD8  # FindFirst/FindNext callback status r0
 LAST_LV_SLOT_VA      = 0x00E8_7FDC  # last applied Live View slot (Still or Movie)
 IN_RAW_DEV_VA        = 0x00E8_7FE0  # 1 while inside Playback RAW Conversion (0x9e / 0x067d), 0 otherwise
-CTRL_SIZE            = 36
+PB_BADGE_ACTIVE_VA   = 0x00E8_7FE4  # 1 while playback UI is rendering a custom film badge (16..27), 0 otherwise
+CTRL_SIZE            = 40
 
 # Free DRAM gap: 0x00e8_8000 .. 0x00f2_0400 (623,616 B)
 SLOT_A_BASE          = 0x00E8_8000
@@ -389,7 +390,7 @@ def synth_film_sim_gvff_12(orig1: bytes) -> list[tuple[tuple[int, int], bytes]]:
 
 
 def assemble_hyb2_r7_stub() -> bytes:
-    """Assemble Cortex-A7 (0 NEON, 0 VFP) HYB2 stub zeroing the full 32 B control block."""
+    """Assemble Cortex-A7 (0 NEON, 0 VFP) HYB2 stub zeroing the full 40 B control block."""
     buf = bytearray(sd.assemble_hyb2_lut_stub())
     # Verify exact bytes of r6 clean_slot_a section inside hyb2_verify_patch before patching
     cs = Cs(CS_ARCH_ARM, CS_MODE_ARM)
@@ -421,13 +422,13 @@ def assemble_hyb2_r7_stub() -> bytes:
     assert buf[helper_off : helper_off + 0x2C] == b"\x00\xf0\x20\xe3" * 11, "stub padding 0x6d0 not NOPs"
     helper_code = pad_nop(asm("""
         mov   r1, #0
-        add   ip, r0, #36
+        add   ip, r0, #40
       zloop:
         str   r1, [r0], #4
         cmp   r0, ip
         blo   zloop
         mov   r1, ip
-        sub   r0, ip, #36
+        sub   r0, ip, #40
         b     0x20690
     """, helper_va), 0x2C)
     assert len(helper_code) == 0x2C
@@ -891,9 +892,11 @@ def build_r7_ram_base(raw_stock: bytes, root: Path) -> tuple[dict[int, bytes], d
     assert len(str_rec_lookup) == 64 and len(str_rec_lookup) <= 0x40, len(str_rec_lookup)
     slot_a.extend(str_rec_lookup)
 
-    # Shared GVFF lookup helper (SLOT_A): resolves a GVFF id to its 16-byte directory entry address
+    # Shared GVFF lookup helper (SLOT_A): resolves a GVFF id to its 12-byte directory entry address
     # (r3, or 0 when out of range).  Same semantics as the stock IMG7 implementations at
-    # 0x03da63cc/6428/6484/64e0 plus one playback feature: while the playback film index at
+    # 0x03da63cc/6428/6484/64e0 plus one playback feature: while the playback film predicate has
+    # marked a custom badge active (PB_BADGE_ACTIVE_VA!=0), RAW Conversion is inactive
+    # (IN_RAW_DEV_VA==0), [0x018d3a34] is non-NULL, and the playback film index at
     # [[0x018d3a34]+0x437] is one of our custom indices 16..27, any stock 36x36 film badge id
     # (0xff0003a9..0xff0003ba) resolves to our matching 36x36 OSD badge (0xff000ef2+k).
     dir_adj = (SLOT_A_BASE + SLOT_A_GVFF_DIR_OFF) - 12
@@ -907,12 +910,11 @@ def build_r7_ram_base(raw_stock: bytes, root: Path) -> tuple[dict[int, bytes], d
         sub     r2, r3, r2
         cmp     r2, #{PB_BADGE_STOCK_COUNT - 1:#x}
         bhi     gl_dir
-        movw    r1, #{PLAYBACK_STATE_VA & 0xFFFF}
-        movt    r1, #{PLAYBACK_STATE_VA >> 16}
-        ldrh    r2, [r1]
-        movw    r1, #{PLAYBACK_MODE_VAL:#x}
-        cmp     r2, r1
-        bne     gl_dir
+        movw    r1, #{PB_BADGE_ACTIVE_VA & 0xFFFF}
+        movt    r1, #{PB_BADGE_ACTIVE_VA >> 16}
+        ldr     r2, [r1]
+        cmp     r2, #0
+        beq     gl_dir
         movw    r1, #{IN_RAW_DEV_VA & 0xFFFF}
         movt    r1, #{IN_RAW_DEV_VA >> 16}
         ldr     r2, [r1]

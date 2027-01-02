@@ -807,7 +807,18 @@ def verify_isp(
     assert film_mode(q, 2, 11, (1, 0, 2, 10, 0, 0, 0, 0, 0)) == 0xA00
     # Slot count clamp (count+2): slot 9 with only 1 SD LUT -> clamped 0 -> stock 0x500
     assert film_mode(q, 2, 11, (9, 0, 0, 1, 0, 0, 0, 0, 0)) == 0x500
-    counts["exif_filmmode_custom"] += 4
+    # Bracket SD LUT indices 29..38 also clamp against min(CUSTOM_LUT_COUNT, 10)
+    ctrl_3 = (0, 0, 0, 3, 0, 0, 0, 0, 0)
+    assert film_mode(q, 2, 27, ctrl_3) == 0xA00
+    assert film_mode(q, 2, 28, ctrl_3) == 0xB00
+    assert film_mode(q, 2, 31, ctrl_3) == 0x903
+    assert film_mode(q, 2, 32, ctrl_3) == 0x500
+    assert film_mode(q, 2, 38, ctrl_3) == 0x500
+    ctrl_0 = (0, 0, 0, 0, 0, 0, 0, 0, 0)
+    assert film_mode(q, 2, 27, ctrl_0) == 0xA00
+    assert film_mode(q, 2, 28, ctrl_0) == 0xB00
+    assert film_mode(q, 2, 29, ctrl_0) == 0x500
+    counts["exif_filmmode_custom"] += 12
     print("[PASS] EXIF FilmMode getter: stock parity, NN/RA/L1..L10 codes (single-shot slots), bracket indices 27..38 (60), movie/RAW/clamp")
 
     verify_playback_filmmode(orig[7], patched[7], counts)

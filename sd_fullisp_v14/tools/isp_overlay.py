@@ -68,11 +68,14 @@ CUSTOM_LUT_COUNT_VA = r7.CUSTOM_LUT_COUNT_VA
 SD_LOAD_STATE_VA = r7.SD_LOAD_STATE_VA
 LAST_LV_SLOT_VA = r7.LAST_LV_SLOT_VA
 IN_RAW_DEV_VA = r7.IN_RAW_DEV_VA
+PB_BADGE_ACTIVE_VA = r7.PB_BADGE_ACTIVE_VA
 SD_LUT_POOL_VA = r7.SD_LUT_POOL_VA
 assert IN_RAW_DEV_VA == r7.CTRL_BASE_VA + 32
+assert PB_BADGE_ACTIVE_VA == r7.CTRL_BASE_VA + 36
 assert ACTIVE_RAW_SLOT_VA + 24 == IN_RAW_DEV_VA
-assert LAST_LV_SLOT_VA + 4 == IN_RAW_DEV_VA
-assert CUSTOM_LUT_COUNT_VA + 20 == IN_RAW_DEV_VA
+assert IN_RAW_DEV_VA + 4 == PB_BADGE_ACTIVE_VA
+assert LAST_LV_SLOT_VA + 8 == PB_BADGE_ACTIVE_VA
+assert CUSTOM_LUT_COUNT_VA + 24 == PB_BADGE_ACTIVE_VA
 
 # Custom-setting library (C1..C7) LUT-shadow sync (see 0x0113D9B4 library copy routine).
 # Library slots 0..6 (= C1..C7) each own a 0x400-byte record block at 0x01A4E368 + slot*0x400
@@ -245,6 +248,15 @@ def apply_r7_overlay(
         cmp    ip, #1
         movweq r0, #0xb00
         bxeq   lr
+        movw   r2, #{CUSTOM_LUT_COUNT_VA & 0xFFFF}
+        movt   r2, #{CUSTOM_LUT_COUNT_VA >> 16}
+        ldr    r2, [r2]
+        cmp    r2, #10
+        movhi  r2, #10
+        add    r2, r2, #1
+        cmp    ip, r2
+        movhi  r0, #0x500
+        bxhi   lr
         movw   r0, #0x8ff
         add    r0, r0, ip
         bx     lr
@@ -279,19 +291,28 @@ def apply_r7_overlay(
         movw    r3, #0x3a34
         movt    r3, #0x18d
         ldr     r2, [r3]
+        cmp     r2, #0
+        beq     pb_pred_zero
         movw    r3, #0x437
         ldrsb   r0, [r2, r3]
         sub     r1, r0, #{r7.PB_CUSTOM_INDEX_BASE}
+        movw    r3, #{r7.PB_BADGE_ACTIVE_VA & 0xFFFF}
+        movt    r3, #{r7.PB_BADGE_ACTIVE_VA >> 16}
         cmp     r1, #{r7.MAX_TOTAL_CUSTOM - 1}
-        bhi     pb_pred_cmp
-        mov     r0, #14
+        movls   r2, #1
+        movhi   r2, #0
+        str     r2, [r3]
+        movls   r0, #14
       pb_pred_cmp:
         cmp     r0, r4
         movne   r0, #0
         moveq   r0, #1
         pop     {{r4, r5, fp, pc}}
       pb_pred_zero:
+        movw    r3, #{r7.PB_BADGE_ACTIVE_VA & 0xFFFF}
+        movt    r3, #{r7.PB_BADGE_ACTIVE_VA >> 16}
         mov     r0, #0
+        str     r0, [r3]
         pop     {{r4, r5, fp, pc}}
     """, pb_pred_va)
     buf.extend(pb_pred_code)
@@ -301,11 +322,10 @@ def apply_r7_overlay(
 
     # 1e. Custom-setting library (C1..C7) LUT-slot shadow sync.  Stock copies all ~250 per-library
     #     fields through 0x0113D9B4, called as 0x1021260(src_lib, dst_lib, sub, mode) where library
-    #     slots 0..6 = C1..C7, 7 = live/BASE, and 8 = sentinel for the active library.  We mirror
-    #     the active custom-LUT slots (still/movie/raw) in the unused tail of each 0x400-byte record
-    #     block so that applying a library (dst=7) restores its LUT slot, saving into a library
-    #     (dst<7) stores the current one, library-to-library copies carry the shadow, and reset/init
-    #     opcodes (r0==r1, mode in {0x25,0x52,0x5e,0x5f}) clear it.
+    #     slots 0..6 = C1..C7, 7 = live/BASE, and 8 = sentinel for the active library.
+    #     sub (r2)==1 or mode (r3)==0x25 resets/initializes from ROM defaults (clears shadow & active
+    #     slot); with sub==0 and r0==r1, mode==0x5f saves/commits live -> rec[r5] and mode==0x5e
+    #     reloads rec[r4] -> live; when r0!=r1, dst=7 applies, src=7 saves, else copies shadow.
     buf.extend(bytes((-len(buf)) % 8))
     rec_sync_va = SLOT_A_BASE + len(buf)
     rec_sync_code = asm(f"""
@@ -313,6 +333,7 @@ def apply_r7_overlay(
         mov    r4, r0
         mov    r5, r1
         mov    r6, r3
+        mov    r12, r2
         cmp    r4, #8
         bne    rs_chk_r5
         {load_imm('r7', SEL_EDIT_MODE_VA)}
@@ -351,13 +372,9 @@ def apply_r7_overlay(
         bhs    rs_done
         {load_imm('r7', SEL_REC_BASE_VA)}
         {load_imm('r8', ACTIVE_STILL_SLOT_VA)}
-        cmp    r4, r5
-        bne    rs_diff
-        cmp    r6, #0x25
-        cmpne  r6, #0x52
-        cmpne  r6, #0x5e
-        cmpne  r6, #0x5f
-        bne    rs_done
+        cmp    r12, #1
+        cmpne  r6, #0x25
+        bne    rs_non_reset
         cmp    r5, #7
         beq    rs_clear
         add    r9, r7, r5, lsl #10
@@ -372,9 +389,81 @@ def apply_r7_overlay(
         cmp    r12, r5
         streq  r10, [r8, #4]
         b      rs_done
+      rs_non_reset:
+        cmp    r4, r5
+        bne    rs_diff
+        cmp    r6, #0x5f
+        bne    rs_chk_reload
+        cmp    r5, #7
+        bhs    rs_done
+        {load_imm('r11', SEL_EDIT_MODE_VA)}
+        ldrb   r10, [r11]
+        cmp    r10, #1
+        {load_imm('r11', SEL_CUR_LIB_VA)}
+        ldrbeq r10, [r11]
+        beq    rs_5f_chk
+        {load_imm('r11', r7.MODE_FLAG_VA)}
+        ldrb   r10, [r11]
+        cmp    r10, #0x2d
+        {load_imm('r11', SEL_ACT_MOVIE_LIB_VA)}
+        ldrbeq r10, [r11]
+        {load_imm('r11', SEL_ACT_STILL_LIB_VA)}
+        ldrbne r10, [r11]
+      rs_5f_chk:
+        cmp    r5, r10
+        bne    rs_done
+        b      rs_save_mode
+      rs_chk_reload:
+        cmp    r6, #0x5e
+        bne    rs_done
+        cmp    r4, #7
+        blo    rs_reload_mode
+        b      rs_done
+      rs_save_mode:
+        add    r9, r7, r5, lsl #10
+        ldrb   r10, [r9, #{SEL_SHADOW_OFF + 3}]
+        cmp    r10, #{SEL_SHADOW_MAGIC}
+        beq    rs_sm_write
+        mov    r10, #0
+        str    r10, [r9, #{SEL_SHADOW_OFF}]
+        mov    r10, #{SEL_SHADOW_MAGIC}
+        strb   r10, [r9, #{SEL_SHADOW_OFF + 3}]
+      rs_sm_write:
+        {load_imm('r11', r7.MODE_FLAG_VA)}
+        ldrb   r10, [r11]
+        cmp    r10, #0x2d
+        ldreq  r10, [r8, #4]
+        strbeq r10, [r9, #{SEL_SHADOW_OFF + 1}]
+        ldrne  r10, [r8, #0]
+        strbne r10, [r9, #{SEL_SHADOW_OFF}]
+        b      rs_done
+      rs_reload_mode:
+        add    r9, r7, r4, lsl #10
+        {load_imm('r11', r7.MODE_FLAG_VA)}
+        ldrb   r11, [r11]
+        cmp    r11, #0x2d
+        moveq  r11, #1
+        movne  r11, #0
+        ldrb   r10, [r9, #{SEL_SHADOW_OFF + 3}]
+        cmp    r10, #{SEL_SHADOW_MAGIC}
+        addeq  r12, r9, r11
+        ldrbeq r10, [r12, #{SEL_SHADOW_OFF}]
+        movne  r10, #0
+        cmp    r11, #0
+        streq  r10, [r8, #0]
+        strne  r10, [r8, #4]
+        b      rs_done
       rs_diff:
         cmp    r5, #7
-        bne    rs_dst_lib
+        beq    rs_apply_lib
+        cmp    r4, #7
+        beq    rs_save_mode
+        add    r9, r7, r5, lsl #10
+        add    r11, r7, r4, lsl #10
+        ldr    r10, [r11, #{SEL_SHADOW_OFF}]
+        str    r10, [r9, #{SEL_SHADOW_OFF}]
+        b      rs_done
+      rs_apply_lib:
         add    r9, r7, r4, lsl #10
         ldrb   r10, [r9, #{SEL_SHADOW_OFF + 3}]
         cmp    r10, #{SEL_SHADOW_MAGIC}
@@ -391,24 +480,6 @@ def apply_r7_overlay(
         str    r10, [r8, #0]
         str    r10, [r8, #4]
         str    r10, [r8, #8]
-        b      rs_done
-      rs_dst_lib:
-        add    r9, r7, r5, lsl #10
-        cmp    r4, #7
-        bne    rs_copy
-        ldr    r10, [r8, #0]
-        strb   r10, [r9, #{SEL_SHADOW_OFF}]
-        ldr    r10, [r8, #4]
-        strb   r10, [r9, #{SEL_SHADOW_OFF + 1}]
-        ldr    r10, [r8, #8]
-        strb   r10, [r9, #{SEL_SHADOW_OFF + 2}]
-        mov    r10, #{SEL_SHADOW_MAGIC}
-        strb   r10, [r9, #{SEL_SHADOW_OFF + 3}]
-        b      rs_done
-      rs_copy:
-        add    r11, r7, r4, lsl #10
-        ldr    r10, [r11, #{SEL_SHADOW_OFF}]
-        str    r10, [r9, #{SEL_SHADOW_OFF}]
       rs_done:
         pop    {{r0-r12, lr}}
         push   {{r4, r5, r6, r7, r8, sb, sl, fp, lr}}
@@ -455,30 +526,44 @@ def apply_r7_overlay(
     """, lib_switch_sync_va)
     buf.extend(lib_switch_sync_code)
 
-    # 1e3. Boot-time active custom bank restore (IMG6 0x01F9C6A0: `strb r0, [r3, #0x800]`).
-    #      Restores ACTIVE_STILL/MOVIE/RAW_SLOT_VA from the booted C1..C7 library shadow so a
-    #      camera powered on while already in C1..C7 starts with its saved custom LUT slots active.
+    # 1e3. Boot-time active custom bank restore (IMG5 0x01169E18: `strb r0, [r6, #0x803]`).
+    #      Restores ACTIVE_STILL_SLOT_VA from [r6, #0x800] (Still bank) and ACTIVE_MOVIE_SLOT_VA
+    #      independently from [r6, #0x802] (Movie bank), clearing to 0 on BASE (>=7) or unmarked.
     buf.extend(bytes((-len(buf)) % 8))
     boot_lib_sync_va = SLOT_A_BASE + len(buf)
     boot_lib_sync_code = asm(f"""
-        strb   r0, [r3, #0x800]
-        push   {{r1, r2, r3, lr}}
+        strb   r0, [r6, #0x803]
+        push   {{r0, r1, r2, r3, lr}}
+        {load_imm('r1', ACTIVE_STILL_SLOT_VA)}
+        ldrb   r0, [r6, #0x800]
         cmp    r0, #7
-        bhs    bls_done
+        bhs    bls_still_zero
         {load_imm('r2', SEL_REC_BASE_VA)}
         add    r2, r2, r0, lsl #10
-        ldrb   r1, [r2, #{SEL_SHADOW_OFF + 3}]
-        cmp    r1, #{SEL_SHADOW_MAGIC}
-        bne    bls_done
-        {load_imm('r3', ACTIVE_STILL_SLOT_VA)}
-        ldrb   r1, [r2, #{SEL_SHADOW_OFF}]
-        str    r1, [r3, #0]
-        ldrb   r1, [r2, #{SEL_SHADOW_OFF + 1}]
-        str    r1, [r3, #4]
-        ldrb   r1, [r2, #{SEL_SHADOW_OFF + 2}]
-        str    r1, [r3, #8]
-      bls_done:
-        pop    {{r1, r2, r3, lr}}
+        ldrb   lr, [r2, #{SEL_SHADOW_OFF + 3}]
+        cmp    lr, #{SEL_SHADOW_MAGIC}
+        ldrbeq lr, [r2, #{SEL_SHADOW_OFF}]
+        movne  lr, #0
+        b      bls_still_store
+      bls_still_zero:
+        mov    lr, #0
+      bls_still_store:
+        str    lr, [r1, #0]
+        ldrb   r0, [r6, #0x802]
+        cmp    r0, #7
+        bhs    bls_movie_zero
+        {load_imm('r2', SEL_REC_BASE_VA)}
+        add    r2, r2, r0, lsl #10
+        ldrb   lr, [r2, #{SEL_SHADOW_OFF + 3}]
+        cmp    lr, #{SEL_SHADOW_MAGIC}
+        ldrbeq lr, [r2, #{SEL_SHADOW_OFF + 1}]
+        movne  lr, #0
+        b      bls_movie_store
+      bls_movie_zero:
+        mov    lr, #0
+      bls_movie_store:
+        str    lr, [r1, #4]
+        pop    {{r0, r1, r2, r3, lr}}
         bx     lr
     """, boot_lib_sync_va)
     buf.extend(boot_lib_sync_code)
@@ -518,6 +603,7 @@ def apply_r7_overlay(
         {load_imm('ip', CUSTOM_LUT_COUNT_VA)}
         mov    r4, #0
         str    r4, [ip, #20]
+        str    r4, [ip, #24]
         ldr    ip, [ip]
         cmp    ip, #10
         movhi  ip, #10
@@ -829,8 +915,8 @@ def apply_r7_overlay(
       psr_chk_type:
         movw   r2, #0x5f4
         ldrh   r2, [r1, r2]
-        cmp    r2, #0x16
-        bne    psr_zero
+        cmp    r2, #0x30
+        beq    psr_zero
         movw   r2, #0x40c
         ldrh   r3, [r1, r2]
         cmp    r3, #0
@@ -1289,11 +1375,11 @@ def apply_r7_overlay(
     hook5(sd.SEND_EVENT_VA, set_event_va, "hook_send_event", "push {r4, r5, r6, r7, fp, lr}")
 
     # 5b. Hook the stock custom-setting library copy routine (0x0113D9B4: src_lib=r0, dst_lib=r1)
-    #     plus bank-switch (0x01FA7938) and boot-restore (0x01F9C6A0) sites so C1..C7 carry their
-    #     custom LUT slot selection across save/apply/copy/reset/switch/reboot.
+    #     plus bank-switch (0x01FA7938) and IMG5 boot-restore (0x01169E18) sites so C1..C7 carry
+    #     their custom LUT slot selection across save/apply/copy/reset/switch/reboot.
     hook5(0x0113D9B4, rec_sync_va, "hook_rec_sync", "push {r4, r5, r6, r7, r8, sb, sl, fp, lr}")
     hook6(0x01FA7938, lib_switch_sync_va, "hook_lib_switch_sync", "mov r1, #0", link=True)
-    hook6(0x01F9C6A0, boot_lib_sync_va, "hook_boot_lib_sync", "strb r0, [r3, #0x800]", link=True)
+    hook5(0x01169E18, boot_lib_sync_va, "hook_boot_lib_sync", "strb r0, [r6, #0x803]", link=True)
 
     # 5c. Aspect 0/4/5: runtime normalizers pass 0..5 through (was 1/2/3 only) and the two
     #     flash-image writers clamp the staged copies to 2 (16:9); see 1g.  The old RAM-shadow
@@ -1593,6 +1679,7 @@ def apply_r7_overlay(
         {load_imm('ip', IN_RAW_DEV_VA)}
         mov  r1, #0
         str  r1, [ip]
+        str  r1, [ip, #4]
       pr_chk:
         mov  ip, #0
         cmp  r3, #6
@@ -2002,6 +2089,7 @@ def apply_r7_overlay(
         {load_imm('r2', LAST_LV_SLOT_VA)}
         mov   ip, #0
         str   ip, [r2, #4]
+        str   ip, [r2, #8]
         bl    {get_active_slot:#x}
         str   ip, [r2]
         ldrb  r3, [r4, #0x17]
@@ -2088,7 +2176,12 @@ def apply_r7_overlay(
     """)
     hook6(sd.SET_SET_INNER_VA, legality_core, "hook_legality_core", "push {r4-r8,sb,sl,fp,lr}")
 
-    getter_hook = stub6("getter_hook", f"""
+    # Place getter_hook in SLOT_A (~15.6 MB from IMG6 0x01d98dcc, within +-32 MB ARM B range)
+    # and clear PB_BADGE_ACTIVE_VA on 0x042d/0x0430 so Playback -> MENU/OK -> Film Sim menu
+    # never leaves stale playback badge redirection active on stock menu icons.
+    buf.extend(bytes((-len(buf)) % 8))
+    getter_hook_va = SLOT_A_BASE + len(buf)
+    getter_hook_code = asm(f"""
         push   {{r4, fp, lr}}
         add    fp, sp, #8
         mov    r4, r0
@@ -2096,9 +2189,18 @@ def apply_r7_overlay(
         cmp    r0, r3
         movwne r3, #0x0430
         cmpne  r0, r3
-        movwne r3, #0x067d
-        cmpne  r0, r3
-        bleq   {call_maybe_load_sd:#x}
+        bne    gh_chk_67d
+        {load_imm('r2', PB_BADGE_ACTIVE_VA)}
+        mov    r3, #0
+        str    r3, [r2]
+        b      gh_load_sd
+      gh_chk_67d:
+        movw   r3, #0x067d
+        cmp    r0, r3
+        bne    gh_inner
+      gh_load_sd:
+        bl     {call_maybe_load_sd:#x}
+      gh_inner:
         bl     {sd.SET_GET_INNER_VA:#x}
         {load_imm('r1', r7.CTRL_BASE_VA)}
         movw   r3, #0x042d
@@ -2123,8 +2225,14 @@ def apply_r7_overlay(
       gh_ret:
         mov    r1, #0
         pop    {{r4, fp, pc}}
-    """)
-    hook6(sd.SET_GET_WRAP_VA, getter_hook, "hook_getter_wrap", "push {fp, lr}")
+    """, getter_hook_va)
+    buf.extend(getter_hook_code)
+    buf.extend(bytes((-len(buf)) % 64))
+    assert SLOT_A_BASE + len(buf) <= r7.SLOT_A_STATIC_CEIL, hex(SLOT_A_BASE + len(buf))
+    assert len(buf) <= r7.SLOT_A_MAX
+    syms["isp_getter_hook"] = getter_hook_va
+    objects.append(["getter_hook", hex(getter_hook_va), len(getter_hook_code)])
+    hook6(sd.SET_GET_WRAP_VA, getter_hook_va, "hook_getter_wrap", "push {fp, lr}")
 
     get_42d_inact = stub6("get_42d_inact", f"""
         {load_imm('r1', ACTIVE_STILL_SLOT_VA)}

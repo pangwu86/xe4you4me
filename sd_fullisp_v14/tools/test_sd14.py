@@ -136,8 +136,8 @@ def verify_all_unicorn(
     OUT_PTR = 0x0800_1000
     ISP_CTX = 0x0800_3000
 
-    # Test 2: hyb2_stage + hyb2_verify_patch zeros FULL 32 B control block & patches IMG1/5/6/7 byte-exact
-    uc.mem_write(r7.CTRL_BASE_VA, b"\xEF\xBE\xAD\xDE" * 8)
+    # Test 2: hyb2_stage + hyb2_verify_patch zeros FULL 40 B control block & patches IMG1/3/5/6/7 byte-exact
+    uc.mem_write(r7.CTRL_BASE_VA, b"\xEF\xBE\xAD\xDE" * 10)
     uc.mem_write(HYB2_STUB_BASE, stub)
     uc.mem_write(0x0004_0000, payload)
     uc.reg_write(UC_ARM_REG_SP, 0x0001_F000)
@@ -159,7 +159,7 @@ def verify_all_unicorn(
         assert bytes(uc.mem_read(base, len(expected_patched[slot]))) == expected_patched[slot], f"RAM mismatch slot {slot}"
     # Mark SD_LOAD_STATE=2 for Tests 3..17 (Test 18 resets & exercises live loader)
     uc.mem_write(SD_LOAD_STATE_VA, struct.pack("<I", 2))
-    print("  [PASS] Test 2: hyb2_stage + hyb2_verify_patch zeroed full 36 B control block (incl. IN_RAW_DEV_VA) & patched IMG1/3/5/6/7 byte-exact")
+    print("  [PASS] Test 2: hyb2_stage + hyb2_verify_patch zeroed full 40 B control block (incl. IN_RAW_DEV_VA & PB_BADGE_ACTIVE_VA) & patched IMG1/3/5/6/7 byte-exact")
 
     # Test 3: Dynamic hwlut_get_count() & hwlut_get_ptr() for count=0, count=5, count=99 (clamped to 10)
     for raw_cnt, exp_cnt in ((0, 4), (5, 9), (99, 14)):
@@ -635,11 +635,22 @@ def verify_all_unicorn(
                     want = 1 if (disp == 0 and ((idx == 0xFF and arg == 0xFFFFFFFF) or idx == arg)) else 0
                     got = _run_pred(idx, arg, disp)
                     assert got == want, (disp, idx, arg, got, want)
+                    assert struct.unpack("<I", uc.mem_read(r7.PB_BADGE_ACTIVE_VA, 4))[0] == 0
             for idx in range(16, 28):
                 for arg in list(range(0, 16)) + [0xFFFFFFFF]:
                     want = 1 if (disp == 0 and arg == 14) else 0
                     got = _run_pred(idx, arg, disp)
                     assert got == want, (disp, idx, arg, got, want)
+                    assert struct.unpack("<I", uc.mem_read(r7.PB_BADGE_ACTIVE_VA, 4))[0] == (1 if disp == 0 else 0)
+        # NULL [0x018D_3A34] in pb_pred returns 0 and clears PB_BADGE_ACTIVE_VA
+        uc.mem_write(r7.PB_BADGE_ACTIVE_VA, struct.pack("<I", 1))
+        uc.mem_write(0x018D_3A34, struct.pack("<I", 0))
+        uc.mem_write(DISP_FLAG, struct.pack("<I", 0))
+        uc.reg_write(UC_ARM_REG_R0, 14); uc.reg_write(UC_ARM_REG_SP, SP); uc.reg_write(UC_ARM_REG_LR, RET)
+        uc.emu_start(r7.PB_PRED_SITE_VA, RET, count=200)
+        assert uc.reg_read(UC_ARM_REG_R0) == 0
+        assert struct.unpack("<I", uc.mem_read(r7.PB_BADGE_ACTIVE_VA, 4))[0] == 0
+        uc.mem_write(0x018D_3A34, struct.pack("<I", PB_STRUCT))
     finally:
         uc.mem_write(0x03A8_D434, orig_disp)
 
@@ -654,28 +665,31 @@ def verify_all_unicorn(
         return tuple(vals)
 
     # Stock badge ids 0xff0003a9..0xff0003ba redirect to our 36x36 OSD badges 0xff000ef2+k
-    # only in Playback mode (0x02e9), outside RAW Conversion (IN_RAW_DEV_VA==0), with non-NULL ptr.
-    uc.mem_write(r7.PLAYBACK_STATE_VA, struct.pack("<H", r7.PLAYBACK_MODE_VAL))
+    # whenever PB_BADGE_ACTIVE_VA!=0, IN_RAW_DEV_VA==0, and [0x018D_3A34]!=0 — regardless of
+    # which playback sub-state ID happens to be in PLAYBACK_STATE_VA (e.g. 0x02e8/0x02e9/0x02df).
+    uc.mem_write(r7.PB_BADGE_ACTIVE_VA, struct.pack("<I", 1))
     uc.mem_write(r7.IN_RAW_DEV_VA, bytes(4))
-    for idx in range(16, 28):
-        k = idx - 16
-        osp = _gvff(r7.PB_OSD_GVFF_BASE + k, 0)
-        assert osp[0] == 36 and osp[1] == 36 and osp[2] == 1 and osp[3] != 0, (idx, osp)
-        for stock_id in range(0xFF00_03A9, 0xFF00_03BB):
-            assert _gvff(stock_id, idx) == osp, (hex(stock_id), idx)
-        # non-badge ids and out-of-range ids unaffected by custom index
-        assert _gvff(0xFF00_0186, idx) == _gvff(0xFF00_0186, 0)
-        assert _gvff(0xFF00_0ECE + k, idx) == _gvff(0xFF00_0ECE + k, 0)
+    for pb_substate in (0x02E9, 0x02E8, 0x02DF):
+        uc.mem_write(r7.PLAYBACK_STATE_VA, struct.pack("<H", pb_substate))
+        for idx in range(16, 28):
+            k = idx - 16
+            osp = _gvff(r7.PB_OSD_GVFF_BASE + k, 0)
+            assert osp[0] == 36 and osp[1] == 36 and osp[2] == 1 and osp[3] != 0, (idx, osp)
+            for stock_id in range(0xFF00_03A9, 0xFF00_03BB):
+                assert _gvff(stock_id, idx) == osp, (hex(pb_substate), hex(stock_id), idx)
+            # non-badge ids and out-of-range ids unaffected by custom index
+            assert _gvff(0xFF00_0186, idx) == _gvff(0xFF00_0186, 0)
+            assert _gvff(0xFF00_0ECE + k, idx) == _gvff(0xFF00_0ECE + k, 0)
     # Stock / unknown film index leaves badges on stock resolution
     stock_badge = _gvff(0xFF00_03A9, 0)
     assert stock_badge[3] != 0 and stock_badge != _gvff(r7.PB_OSD_GVFF_BASE, 0)
     for idx in list(range(0, 16)) + [0xFF]:
         assert _gvff(0xFF00_03A9, idx) == stock_badge, idx
     assert _gvff(0xFF00_1000, 16)[0] == 0 and _gvff(0xFF00_1000, 0)[0] == 0
-    # Negative guards: Live View, RAW Conversion, and NULL [0x018D_3A34] must NOT redirect/crash
-    uc.mem_write(r7.PLAYBACK_STATE_VA, struct.pack("<H", 0x02DF))
+    # Negative guards: PB_BADGE_ACTIVE_VA==0, IN_RAW_DEV_VA==1, and NULL [0x018D_3A34] must NOT redirect/crash
+    uc.mem_write(r7.PB_BADGE_ACTIVE_VA, bytes(4))
     assert _gvff(0xFF00_03A9, 18) == stock_badge
-    uc.mem_write(r7.PLAYBACK_STATE_VA, struct.pack("<H", r7.PLAYBACK_MODE_VAL))
+    uc.mem_write(r7.PB_BADGE_ACTIVE_VA, struct.pack("<I", 1))
     uc.mem_write(r7.IN_RAW_DEV_VA, struct.pack("<I", 1))
     assert _gvff(0xFF00_03A9, 18) == stock_badge
     uc.mem_write(r7.IN_RAW_DEV_VA, bytes(4))
@@ -685,7 +699,8 @@ def verify_all_unicorn(
     uc.mem_write(0x018D_3A34, struct.pack("<I", PB_STRUCT))
     uc.mem_write(r7.PLAYBACK_STATE_VA, struct.pack("<H", 0x02DF))
     uc.mem_write(r7.IN_RAW_DEV_VA, bytes(4))
-    print("  [PASS] Test 8b: playback predicate hook (custom 16..27 -> slot 14, stock parity) & guarded 36x36 badge redirect")
+    uc.mem_write(r7.PB_BADGE_ACTIVE_VA, bytes(4))
+    print("  [PASS] Test 8b: playback predicate hook (custom 16..27 -> slot 14, sets PB_BADGE_ACTIVE) & guarded 36x36 badge redirect")
 
     # Test 9: 0x01ff25ac..0x01ff25bc hardware 3D LUT enable hook (slots 1..12)
     FRAME_SP = SP - 16
@@ -947,32 +962,55 @@ def verify_all_unicorn(
             uc.emu_start(0x01FF_FEB0, 0x01FF_FEB4, count=1000)
             assert uc.mem_read(ISP_CTX + 0x71, 1)[0] == exp_id, (st_s, rw_s, hex(mf))
             assert struct.unpack("<I", uc.mem_read(IN_RAW_DEV_VA, 4))[0] == 1
-    # Verify producer (Live View caller lr=0x0200_0310) clears IN_RAW_DEV_VA=0 even on Provia (r3=0)!
+    # Verify producer (Live View caller lr=0x0200_0310) clears IN_RAW_DEV_VA=0 & PB_BADGE_ACTIVE_VA=0 even on Provia (r3=0)!
     uc.mem_write(ACTIVE_STILL_SLOT_VA, struct.pack("<I", 3))
     uc.mem_write(ACTIVE_MOVIE_SLOT_VA, struct.pack("<I", 6))
     uc.mem_write(ACTIVE_RAW_SLOT_VA, struct.pack("<I", 1))
     for r3_in in (0, 6):
         for mf, exp_id in ((0x00, 3 if r3_in == 6 else 0), (0x2D, 6 if r3_in == 6 else 0)):
             uc.mem_write(IN_RAW_DEV_VA, struct.pack("<I", 1))
+            uc.mem_write(r7.PB_BADGE_ACTIVE_VA, struct.pack("<I", 1))
             uc.mem_write(r7.MODE_FLAG_VA, bytes([mf]))
             uc.mem_write(ISP_CTX, bytes(0x100))
             uc.reg_write(UC_ARM_REG_R0, ISP_CTX + 0x5A); uc.reg_write(UC_ARM_REG_R3, r3_in)
             uc.reg_write(UC_ARM_REG_SP, SP); uc.reg_write(UC_ARM_REG_LR, 0x0200_0310)
             uc.emu_start(0x01FF_FEB0, 0x01FF_FEB4, count=1000)
             assert struct.unpack("<I", uc.mem_read(IN_RAW_DEV_VA, 4))[0] == 0, (r3_in, hex(mf))
+            assert struct.unpack("<I", uc.mem_read(r7.PB_BADGE_ACTIVE_VA, 4))[0] == 0, (r3_in, hex(mf))
             assert uc.mem_read(ISP_CTX + 0x71, 1)[0] == exp_id, (r3_in, hex(mf))
-    # Verify lv_incr_lut clears IN_RAW_DEV_VA=0 before calling get_active_slot()
+    # Verify lv_incr_lut clears IN_RAW_DEV_VA=0 & PB_BADGE_ACTIVE_VA=0 before calling get_active_slot()
     uc.mem_write(IN_RAW_DEV_VA, struct.pack("<I", 1))
+    uc.mem_write(r7.PB_BADGE_ACTIVE_VA, struct.pack("<I", 1))
     uc.mem_write(ACTIVE_RAW_SLOT_VA, struct.pack("<I", 2))
     last_s, _, _ = _run_lv_incr(0x00, 3, 6, 3, en_17=1)
     assert struct.unpack("<I", uc.mem_read(IN_RAW_DEV_VA, 4))[0] == 0 and last_s == 3
-    # Verify set_event for Still (0x42d) & Movie (0x430) clears IN_RAW_DEV_VA=0
+    assert struct.unpack("<I", uc.mem_read(r7.PB_BADGE_ACTIVE_VA, 4))[0] == 0
+    # Verify set_event for Still (0x42d) & Movie (0x430) clears IN_RAW_DEV_VA=0 & PB_BADGE_ACTIVE_VA=0
     for sid in (0x042D, 0x0430):
         uc.mem_write(IN_RAW_DEV_VA, struct.pack("<I", 1))
+        uc.mem_write(r7.PB_BADGE_ACTIVE_VA, struct.pack("<I", 1))
         uc.reg_write(UC_ARM_REG_R0, 0x31); uc.reg_write(UC_ARM_REG_R1, sid); uc.reg_write(UC_ARM_REG_R2, 26)
         uc.reg_write(UC_ARM_REG_SP, SP); uc.reg_write(UC_ARM_REG_LR, RET)
         uc.emu_start(sd.SEND_EVENT_VA, sd.SEND_EVENT_VA + 4, count=1000)
         assert struct.unpack("<I", uc.mem_read(IN_RAW_DEV_VA, 4))[0] == 0, hex(sid)
+        assert struct.unpack("<I", uc.mem_read(r7.PB_BADGE_ACTIVE_VA, 4))[0] == 0, hex(sid)
+    # Verify getter_hook (SLOT_A) clears PB_BADGE_ACTIVE_VA on 0x042d/0x0430 (Playback -> MENU/OK
+    # -> Film Sim menu) so gvff_lookup stops redirecting 0xff0003a9..0xff0003ba, while 0x067d keeps it
+    uc.mem_write(0x0800_2000, struct.pack("<I", 12))
+    uc.mem_write(0x018D_3A34, struct.pack("<I", PB_STRUCT))
+    uc.mem_write(PB_STRUCT + 0x437, bytes([18]))
+    stock_badge_17 = _gvff(0xFF00_03A9, 0)
+    custom_badge_17 = _gvff(r7.PB_OSD_GVFF_BASE + 2, 0)
+    assert custom_badge_17 != stock_badge_17
+    for sid, exp_pb in ((0x042D, 0), (0x0430, 0), (0x067D, 1)):
+        uc.mem_write(r7.PB_BADGE_ACTIVE_VA, struct.pack("<I", 1))
+        uc.mem_write(IN_RAW_DEV_VA, bytes(4))
+        assert _gvff(0xFF00_03A9, 18) == custom_badge_17
+        uc.reg_write(UC_ARM_REG_R0, sid); uc.reg_write(UC_ARM_REG_SP, SP); uc.reg_write(UC_ARM_REG_LR, RET)
+        uc.emu_start(sd.SET_GET_WRAP_VA, RET, count=1000)
+        assert struct.unpack("<I", uc.mem_read(r7.PB_BADGE_ACTIVE_VA, 4))[0] == exp_pb, hex(sid)
+        assert _gvff(0xFF00_03A9, 18) == (custom_badge_17 if exp_pb else stock_badge_17), hex(sid)
+    uc.mem_write(r7.PB_BADGE_ACTIVE_VA, bytes(4))
     # Restore Still mode state
     uc.mem_write(r7.PLAYBACK_STATE_VA, struct.pack("<H", 0x02DF))
     uc.mem_write(r7.MODE_FLAG_VA, b"\x00")
@@ -1018,11 +1056,17 @@ def verify_all_unicorn(
     uc.mem_write(ACTIVE_STILL_SLOT_VA, struct.pack("<III", 0, 0, 0))
     _call_rec(2, 7)
     assert struct.unpack("<III", uc.mem_read(ACTIVE_STILL_SLOT_VA, 12)) == (3, 0, 5)
-    # 2) Save live -> library slot 5 (C6): shadow stores current ACTIVE_* + marker
+    # 2) Save live -> library slot 5 (C6): updates ONLY the current mode's byte (+0x3E0 Still / +0x3E1 Movie)
     rec5 = SEL_REC_BASE_VA + 5 * 0x400
+    uc.mem_write(rec5 + SEL_SHADOW_OFF, bytes(4))
+    uc.mem_write(r7.MODE_FLAG_VA, b"\x00")
     uc.mem_write(ACTIVE_STILL_SLOT_VA, struct.pack("<III", 1, 4, 0))
     _call_rec(7, 5)
+    assert bytes(uc.mem_read(rec5 + SEL_SHADOW_OFF, 4)) == bytes([1, 0, 0, SEL_SHADOW_MAGIC])
+    uc.mem_write(r7.MODE_FLAG_VA, b"\x2d")
+    _call_rec(7, 5)
     assert bytes(uc.mem_read(rec5 + SEL_SHADOW_OFF, 4)) == bytes([1, 4, 0, SEL_SHADOW_MAGIC])
+    uc.mem_write(r7.MODE_FLAG_VA, b"\x00")
     # 3) Library-to-library copy (2 -> 4) carries the shadow
     rec4 = SEL_REC_BASE_VA + 4 * 0x400
     _call_rec(2, 4)
@@ -1079,15 +1123,64 @@ def verify_all_unicorn(
     uc.mem_write(ACTIVE_STILL_SLOT_VA, struct.pack("<III", 0, 1, 0))
     _call_rec(5, 7)
     assert struct.unpack("<III", uc.mem_read(ACTIVE_STILL_SLOT_VA, 12)) == (1, 4, 0)
-    # 9) Reset opcodes (r0==r1, mode in 0x25/0x52/0x5e/0x5f) clear shadow & matching active slot
-    for rst_mode in (0x25, 0x52, 0x5E, 0x5F):
+    # 9) Factory reset (sub==1) & factory init (mode==0x25) clear shadow & matching active slot
+    for rst_sub, rst_mode in ((1, 0x52), (0, 0x25)):
         uc.mem_write(rec4 + SEL_SHADOW_OFF, bytes([6, 7, 2, SEL_SHADOW_MAGIC]))
         uc.mem_write(SEL_ACT_STILL_LIB_VA, b"\x04")
         uc.mem_write(SEL_ACT_MOVIE_LIB_VA, b"\x01")
         uc.mem_write(ACTIVE_STILL_SLOT_VA, struct.pack("<III", 6, 8, 2))
-        _call_rec(4, 4, mode=rst_mode)
-        assert bytes(uc.mem_read(rec4 + SEL_SHADOW_OFF, 4)) == bytes(4), hex(rst_mode)
-        assert struct.unpack("<III", uc.mem_read(ACTIVE_STILL_SLOT_VA, 12)) == (0, 8, 2), hex(rst_mode)
+        _call_rec(4, 4, sub=rst_sub, mode=rst_mode)
+        assert bytes(uc.mem_read(rec4 + SEL_SHADOW_OFF, 4)) == bytes(4), (rst_sub, hex(rst_mode))
+        assert struct.unpack("<III", uc.mem_read(ACTIVE_STILL_SLOT_VA, 12)) == (0, 8, 2), (rst_sub, hex(rst_mode))
+    # 9b) Save/commit (r0==r1, sub==0, mode==0x5f):
+    #     - saves ONLY when r5 matches the active/edited bank (prevents batch 0..6 loops from
+    #       clobbering other banks)
+    #     - writes ONLY the current mode's byte (+0x3E0 Still, +0x3E1 Movie)
+    uc.mem_write(SEL_EDIT_MODE_VA, b"\x00")
+    uc.mem_write(r7.MODE_FLAG_VA, b"\x00")
+    uc.mem_write(SEL_ACT_STILL_LIB_VA, b"\x04")
+    uc.mem_write(SEL_ACT_MOVIE_LIB_VA, b"\x01")
+    uc.mem_write(rec4 + SEL_SHADOW_OFF, bytes([1, 8, 6, SEL_SHADOW_MAGIC]))
+    uc.mem_write(ACTIVE_STILL_SLOT_VA, struct.pack("<III", 3, 5, 2))
+    _call_rec(4, 4, sub=0, mode=0x5F)
+    assert bytes(uc.mem_read(rec4 + SEL_SHADOW_OFF, 4)) == bytes([3, 8, 6, SEL_SHADOW_MAGIC])
+    # Edit mode Movie save (EDIT_MODE=1, CUR_LIB=4, MODE_FLAG=0x2d): updates ONLY +0x3E1
+    uc.mem_write(SEL_EDIT_MODE_VA, b"\x01")
+    uc.mem_write(SEL_CUR_LIB_VA, b"\x04")
+    uc.mem_write(r7.MODE_FLAG_VA, b"\x2d")
+    _call_rec(4, 4, sub=0, mode=0x5F)
+    assert bytes(uc.mem_read(rec4 + SEL_SHADOW_OFF, 4)) == bytes([3, 5, 6, SEL_SHADOW_MAGIC])
+    # Batch 0..6 0x5f loop (like 0x01FAC990 / 0x01F9D2A0) in Still mode with ACT_STILL=2:
+    # ONLY rec[2]+0x3E0 changes; all 6 other banks stay completely untouched!
+    uc.mem_write(SEL_EDIT_MODE_VA, b"\x00")
+    uc.mem_write(r7.MODE_FLAG_VA, b"\x00")
+    uc.mem_write(SEL_ACT_STILL_LIB_VA, b"\x02")
+    uc.mem_write(ACTIVE_STILL_SLOT_VA, struct.pack("<III", 9, 4, 7))
+    saved_banks = {}
+    for s in range(7):
+        rec_s = SEL_REC_BASE_VA + s * 0x400
+        pat = bytes([(s + 1) & 0xFF, (s + 3) & 0xFF, (s + 5) & 0xFF, SEL_SHADOW_MAGIC])
+        uc.mem_write(rec_s + SEL_SHADOW_OFF, pat)
+        saved_banks[s] = pat
+    for s in range(7):
+        _call_rec(s, s, sub=0, mode=0x5F)
+    for s in range(7):
+        rec_s = SEL_REC_BASE_VA + s * 0x400
+        got = bytes(uc.mem_read(rec_s + SEL_SHADOW_OFF, 4))
+        exp = bytes([9, saved_banks[s][1], saved_banks[s][2], SEL_SHADOW_MAGIC]) if s == 2 else saved_banks[s]
+        assert got == exp, (s, got, exp)
+    # 9c) Reload/revert (r0==r1, sub==0, mode==0x5e) restores ONLY the current mode's active slot
+    uc.mem_write(rec4 + SEL_SHADOW_OFF, bytes([3, 5, 6, SEL_SHADOW_MAGIC]))
+    uc.mem_write(r7.MODE_FLAG_VA, b"\x00")
+    uc.mem_write(ACTIVE_STILL_SLOT_VA, struct.pack("<III", 1, 10, 2))
+    _call_rec(4, 4, sub=0, mode=0x5E)
+    assert bytes(uc.mem_read(rec4 + SEL_SHADOW_OFF, 4)) == bytes([3, 5, 6, SEL_SHADOW_MAGIC])
+    assert struct.unpack("<III", uc.mem_read(ACTIVE_STILL_SLOT_VA, 12)) == (3, 10, 2)
+    uc.mem_write(r7.MODE_FLAG_VA, b"\x2d")
+    uc.mem_write(ACTIVE_STILL_SLOT_VA, struct.pack("<III", 1, 10, 2))
+    _call_rec(4, 4, sub=0, mode=0x5E)
+    assert struct.unpack("<III", uc.mem_read(ACTIVE_STILL_SLOT_VA, 12)) == (1, 5, 2)
+    uc.mem_write(r7.MODE_FLAG_VA, b"\x00")
     # 10) Sentinel 8 resolves via EDIT_MODE/CUR_LIB or MODE_FLAG/ACT_*_LIB
     uc.mem_write(rec5 + SEL_SHADOW_OFF, bytes([3, 4, 5, SEL_SHADOW_MAGIC]))
     uc.mem_write(SEL_EDIT_MODE_VA, b"\x00")
@@ -1096,12 +1189,13 @@ def verify_all_unicorn(
     uc.mem_write(ACTIVE_STILL_SLOT_VA, struct.pack("<III", 0, 0, 0))
     _call_rec(8, 7)
     assert struct.unpack("<III", uc.mem_read(ACTIVE_STILL_SLOT_VA, 12)) == (3, 4, 5)
-    uc.mem_write(rec4 + SEL_SHADOW_OFF, bytes(4))
+    uc.mem_write(rec4 + SEL_SHADOW_OFF, bytes([9, 6, 3, SEL_SHADOW_MAGIC]))
     uc.mem_write(SEL_EDIT_MODE_VA, b"\x01")
     uc.mem_write(SEL_CUR_LIB_VA, b"\x04")
+    uc.mem_write(r7.MODE_FLAG_VA, b"\x00")
     uc.mem_write(ACTIVE_STILL_SLOT_VA, struct.pack("<III", 2, 3, 1))
     _call_rec(7, 8)
-    assert bytes(uc.mem_read(rec4 + SEL_SHADOW_OFF, 4)) == bytes([2, 3, 1, SEL_SHADOW_MAGIC])
+    assert bytes(uc.mem_read(rec4 + SEL_SHADOW_OFF, 4)) == bytes([2, 6, 3, SEL_SHADOW_MAGIC])
     # 11) lib_switch_sync (IMG6 0x01FA7938): restores Still/Movie slot or clears on BASE (7)
     assert syms["hook_lib_switch_sync"] == 0x01FA7938
     uc.mem_write(rec2 + SEL_SHADOW_OFF, bytes([2, 6, 4, SEL_SHADOW_MAGIC]))
@@ -1122,16 +1216,32 @@ def verify_all_unicorn(
     uc.emu_start(0x01FA7938, 0x01FA793C, count=500)
     assert struct.unpack("<II", uc.mem_read(ACTIVE_STILL_SLOT_VA, 8)) == (2, 0)
     uc.mem_write(r7.MODE_FLAG_VA, b"\x00")
-    # 12) boot_lib_sync (IMG6 0x01F9C6A0): writes [0x01AF3DA8] and restores all 3 slots from shadow
-    assert syms["hook_boot_lib_sync"] == 0x01F9C6A0
-    uc.mem_write(rec5 + SEL_SHADOW_OFF, bytes([1, 5, 3, SEL_SHADOW_MAGIC]))
+    # 12) boot_lib_sync (IMG5 0x01169E18): writes [r6, #0x803], preserves r6, restores Still from
+    #     [r6, #0x800] and Movie independently from [r6, #0x802]; IMG6 0x01F9C6A0 (reset menu) stays stock.
+    assert syms["hook_boot_lib_sync"] == 0x01169E18
+    assert bytes(uc.mem_read(0x01F9C6A0, 4)) == origs[6][0x01F9C6A0 - B6 : 0x01F9C6A4 - B6]
+    uc.mem_write(rec5 + SEL_SHADOW_OFF, bytes([1, 9, 3, SEL_SHADOW_MAGIC]))
+    uc.mem_write(rec2 + SEL_SHADOW_OFF, bytes([8, 6, 4, SEL_SHADOW_MAGIC]))
     uc.mem_write(ACTIVE_STILL_SLOT_VA, struct.pack("<III", 0, 0, 0))
-    uc.mem_write(SEL_ACT_STILL_LIB_VA, b"\x07")
-    uc.reg_write(UC_ARM_REG_R0, 5); uc.reg_write(UC_ARM_REG_R3, 0x01AF_35A8)
+    uc.mem_write(SEL_ACT_STILL_LIB_VA, b"\x05")
+    uc.mem_write(SEL_ACT_MOVIE_LIB_VA, b"\x02")
+    uc.mem_write(0x01AF_3DAB, b"\xFF")  # +0x803
+    uc.reg_write(UC_ARM_REG_R0, 5); uc.reg_write(UC_ARM_REG_R6, 0x01AF_35A8)
     uc.reg_write(UC_ARM_REG_SP, SP); uc.reg_write(UC_ARM_REG_LR, RET)
-    uc.emu_start(0x01F9C6A0, 0x01F9C6A4, count=500)
-    assert uc.mem_read(SEL_ACT_STILL_LIB_VA, 1) == b"\x05"
-    assert struct.unpack("<III", uc.mem_read(ACTIVE_STILL_SLOT_VA, 12)) == (1, 5, 3)
+    uc.emu_start(0x01169E18, 0x01169E1C, count=500)
+    assert uc.mem_read(0x01AF_3DAB, 1) == b"\x05"
+    assert uc.reg_read(UC_ARM_REG_R6) == 0x01AF_35A8
+    assert uc.reg_read(UC_ARM_REG_R0) == 5
+    assert struct.unpack("<III", uc.mem_read(ACTIVE_STILL_SLOT_VA, 12)) == (1, 6, 0)
+    # BASE (7) and unmarked bank clear active Still/Movie slots to 0
+    uc.mem_write(rec3 + SEL_SHADOW_OFF, bytes([9, 9, 9, 0x00]))
+    uc.mem_write(SEL_ACT_STILL_LIB_VA, b"\x07")
+    uc.mem_write(SEL_ACT_MOVIE_LIB_VA, b"\x03")
+    uc.reg_write(UC_ARM_REG_R0, 7); uc.reg_write(UC_ARM_REG_R6, 0x01AF_35A8)
+    uc.reg_write(UC_ARM_REG_SP, SP); uc.reg_write(UC_ARM_REG_LR, RET)
+    uc.emu_start(0x01169E18, 0x01169E1C, count=500)
+    assert uc.mem_read(0x01AF_3DAB, 1) == b"\x07"
+    assert struct.unpack("<III", uc.mem_read(ACTIVE_STILL_SLOT_VA, 12)) == (0, 0, 0)
     # Restore SEL_EDIT_MODE_VA=0, SEL_ACT_*=0 for subsequent tests
     uc.mem_write(SEL_EDIT_MODE_VA, b"\x00")
     uc.mem_write(SEL_ACT_STILL_LIB_VA, b"\x00")
@@ -1250,17 +1360,18 @@ def verify_all_unicorn(
         assert uc.reg_read(UC_ARM_REG_PC) == RET
         return uc.reg_read(UC_ARM_REG_R0)
 
-    # All 6 aspect ratios pass when valid still photo
-    for w, h in ((5536, 4152), (6240, 4160), (6240, 3512), (4160, 4160), (6240, 2304), (5200, 4160)):
-        assert _run_show_res(PB_STRUCT, 0, 0, 0x16, w, h) == 1, (w, h)
-    # Stock still/UI guards return 0
-    assert _run_show_res(0, 0, 0, 0x16, 6240, 4160) == 0
-    assert _run_show_res(PB_STRUCT, 4, 0, 0x16, 6240, 4160) == 0
-    assert _run_show_res(PB_STRUCT, 1, 0, 0x16, 6240, 4160) == 0
-    assert _run_show_res(PB_STRUCT, 0, 0x29, 0x16, 6240, 4160) == 0
+    # All 6 aspect ratios pass for normal still (0x00), panorama (0x16), and RAW (0x40)
+    for ftype in (0x00, 0x16, 0x40):
+        for w, h in ((5536, 4152), (6240, 4160), (6240, 3512), (4160, 4160), (6240, 2304), (5200, 4160)):
+            assert _run_show_res(PB_STRUCT, 0, 0, ftype, w, h) == 1, (hex(ftype), w, h)
+    # Stock UI/movie guards return 0 (only 0x30 movie rejected among ftypes)
+    assert _run_show_res(0, 0, 0, 0x00, 6240, 4160) == 0
+    assert _run_show_res(PB_STRUCT, 4, 0, 0x00, 6240, 4160) == 0
+    assert _run_show_res(PB_STRUCT, 1, 0, 0x00, 6240, 4160) == 0
+    assert _run_show_res(PB_STRUCT, 0, 0x29, 0x00, 6240, 4160) == 0
     assert _run_show_res(PB_STRUCT, 0, 0, 0x30, 6240, 4160) == 0
-    assert _run_show_res(PB_STRUCT, 0, 0, 0x16, 0, 4160) == 0
-    assert _run_show_res(PB_STRUCT, 0, 0, 0x16, 6240, 0) == 0
+    assert _run_show_res(PB_STRUCT, 0, 0, 0x00, 0, 4160) == 0
+    assert _run_show_res(PB_STRUCT, 0, 0, 0x00, 6240, 0) == 0
 
     # Verify pb_res_prefix derives ratio from photo pixels [[0x018D3A34]+0x40C/+0x40E], NOT shooting aspect
     PSTATE = 0x01A4_2100
