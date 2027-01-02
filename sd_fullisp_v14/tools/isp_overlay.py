@@ -1355,16 +1355,26 @@ def apply_r7_overlay(
     res_off = 0x03A91904 - B7
     assert bytes(pb7[res_off : res_off + 4]) == asm("movw r0, #0xec50", 0x03A91904)
     pb7[res_off : res_off + 4] = asm(f"b {res_tramp:#x}", 0x03A91904)
-    # 1i: force the WxH info line for every aspect code (stock 0x03a919d0 only returns 1 for
-    # images wider than 16:9, so 3:2/16:9/1:1/4:3/5:4 never showed it).  Return 1 always; the
-    # formatter itself stays empty when there is no image / invalid state.
-    wide_off = 0x03A919D0 - B7
-    assert bytes(pb7[wide_off : wide_off + 8]) == asm("str fp, [sp, #-4]!\nadd fp, sp, #0", 0x03A919D0)
-    pb7[wide_off : wide_off + 8] = asm("mov r0, #1\nbx lr", 0x03A919D0)
+    # 1i: force the WxH info line in the four playback-info-bar builders only.  Stock
+    # 0x03a919d0 returns 1 only for images wider than 16:9, so 3:2/16:9/1:1/4:3/5:4 never
+    # showed the line.  Do NOT patch 0x03a919d0 itself: the two other callers (0x03c63394 /
+    # 0x03c65af0, playback touch-button bar) use the same flag to add the extra "Play" button
+    # (regression in the first r19 attempt).  Patch each of the four info-bar call sites
+    # (bl 0x03a919d0 -> mov r0, #1) instead; 0x03a919d0 and its touch-bar callers stay stock.
+    pb_show_res_sites = []
+    for site in (0x03AEC4E4, 0x03AF2160, 0x03AF7674, 0x03AFD374):
+        off = site - B7
+        assert bytes(pb7[off : off + 4]) == asm(f"bl {0x03A919D0:#x}", site), hex(site)
+        pb7[off : off + 4] = asm("mov r0, #1", site)
+        pb_show_res_sites.append(site)
+    # touch-button bar call sites must remain stock (Play button gating)
+    for site in (0x03C63394, 0x03C65AF0):
+        off = site - B7
+        assert bytes(pb7[off : off + 4]) == asm(f"bl {0x03A919D0:#x}", site), hex(site)
     patched[7] = bytes(pb7)
     syms["hook_pb_ratio_prefix"] = 0x03AAB260
     syms["hook_pb_res_prefix"] = 0x03A91904
-    syms["hook_pb_show_res"] = 0x03A919D0
+    syms["hook_pb_show_res"] = 0x03AEC4E4
 
     # 8. Context initializer & mode-aware producer
     initializer = stub6("initialize", f"""

@@ -1125,8 +1125,14 @@ def verify_all_unicorn(
     #     only "WxH".  Now 0x03a919d0 returns 1 for every image, 0x03a91904 is hooked to
     #     pb_res_prefix which prepends "<ratio> " from the playback aspect state into the
     #     0x0387EC50 buffer -> "3:2 6240x4160" / "65:24 6240x2304" / ...
-    assert syms["hook_pb_show_res"] == 0x03A919D0 and syms["hook_pb_res_prefix"] == 0x03A91904
-    assert bytes(uc.mem_read(0x03A919D0, 8)) == asm("mov r0, #1\nbx lr", 0x03A919D0)
+    assert syms["hook_pb_show_res"] == 0x03AEC4E4 and syms["hook_pb_res_prefix"] == 0x03A91904
+    # 0x03a919d0 itself stays stock (touch-bar callers use it to gate the Play button);
+    # only the four info-bar call sites are forced to "mov r0, #1".
+    assert bytes(uc.mem_read(0x03A919D0, 8)) == origs[7][0x03A919D0 - B7 : 0x03A919D0 - B7 + 8]
+    for site in (0x03AEC4E4, 0x03AF2160, 0x03AF7674, 0x03AFD374):
+        assert bytes(uc.mem_read(site, 4)) == asm("mov r0, #1", site), hex(site)
+    for site in (0x03C63394, 0x03C65AF0):
+        assert bytes(uc.mem_read(site, 4)) == asm(f"bl {0x03A919D0:#x}", site), hex(site)
     assert uc.mem_read(0x03A91904, 4) == asm(f"b {syms['pb_res_tramp']:#x}", 0x03A91904)[:4]
     assert uc.mem_read(syms["pb_res_tramp"], 4) == asm(f"b {syms['pb_res_prefix']:#x}", syms["pb_res_tramp"])[:4]
     # aspect state used by the playback text provider: [[0x01A425D0]+0x70]
