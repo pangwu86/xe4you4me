@@ -1118,6 +1118,12 @@ def assemble_utf8_helper(va: int) -> bytes:
         and     r4, r4, #0x1F
         mov     r4, r4, lsl #6
         ldrb    lr, [r1], #1
+        cmp     lr, #0
+        beq     u_done
+        and     ip, lr, #0xC0
+        cmp     ip, #0x80
+        subne   r1, r1, #1
+        bne     u_repl
         and     lr, lr, #0x3F
         orr     r4, r4, lr
         b       u_emit
@@ -1128,9 +1134,21 @@ def assemble_utf8_helper(va: int) -> bytes:
         and     r4, r4, #0x0F
         mov     r4, r4, lsl #12
         ldrb    lr, [r1], #1
+        cmp     lr, #0
+        beq     u_done
+        and     ip, lr, #0xC0
+        cmp     ip, #0x80
+        subne   r1, r1, #1
+        bne     u_repl
         and     lr, lr, #0x3F
         orr     r4, r4, lr, lsl #6
         ldrb    lr, [r1], #1
+        cmp     lr, #0
+        beq     u_done
+        and     ip, lr, #0xC0
+        cmp     ip, #0x80
+        subne   r1, r1, #1
+        bne     u_repl
         and     lr, lr, #0x3F
         orr     r4, r4, lr
         b       u_emit
@@ -1146,7 +1164,7 @@ def assemble_utf8_helper(va: int) -> bytes:
         mov     r0, r3
         pop     {r4, pc}
     """, va)
-    assert len(code) <= 160, len(code)
+    assert len(code) <= 240, len(code)
     return code
 
 

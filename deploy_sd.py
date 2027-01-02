@@ -23,6 +23,7 @@ import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
+IS_MACOS = sys.platform == "darwin"
 
 
 def _ensure_numpy() -> None:
@@ -106,9 +107,10 @@ def print_summary() -> None:
 
 
 def _clean_mac_metadata(path: Path) -> None:
-    for p in [path, *path.glob("._*"), *path.glob(".DS_Store")]:
-        if p.is_file() or p.is_dir():
-            subprocess.run(["xattr", "-c", str(p)], capture_output=True)
+    if IS_MACOS:
+        for p in [path, *path.glob("._*"), *path.glob(".DS_Store")]:
+            if p.is_file() or p.is_dir():
+                subprocess.run(["xattr", "-c", str(p)], capture_output=True)
     for p in path.glob("._*"):
         p.unlink(missing_ok=True)
     (path / ".DS_Store").unlink(missing_ok=True)
@@ -116,7 +118,8 @@ def _clean_mac_metadata(path: Path) -> None:
 
 def _copy_clean(src: Path, dst: Path) -> None:
     shutil.copyfile(src, dst)
-    subprocess.run(["xattr", "-c", str(dst)], capture_output=True)
+    if IS_MACOS:
+        subprocess.run(["xattr", "-c", str(dst)], capture_output=True)
 
 
 def write_payload(target: Path) -> None:
@@ -134,7 +137,7 @@ def write_payload(target: Path) -> None:
 
     _clean_mac_metadata(target)
     _clean_mac_metadata(lut_dir)
-    if os.uname().sysname == "Darwin":
+    if IS_MACOS:
         subprocess.run(["sync"], check=False)
         # dot_clean is harmless and clears AppleDouble leftovers if available
         subprocess.run(["dot_clean", "-m", str(target)], capture_output=True)
@@ -196,16 +199,19 @@ def main(argv: list[str]) -> int:
         if not sd.is_dir():
             print(f"[ERROR] SD mount path does not exist: {sd}", file=sys.stderr)
             return 1
-        if os.uname().sysname == "Darwin" and not str(sd).startswith("/Volumes/"):
+        if IS_MACOS and not str(sd).startswith("/Volumes/"):
             print(f"[ERROR] refusing to write outside /Volumes: {sd}", file=sys.stderr)
             return 1
         write_payload(sd)
         print(f"Deployed clean payload to {sd}")
         if args.eject:
-            if os.uname().sysname != "Darwin":
+            if not IS_MACOS:
                 print("[WARN] --eject only implemented on macOS; eject manually")
             else:
-                subprocess.run(["diskutil", "eject", str(sd)], check=False)
+                res = subprocess.run(["diskutil", "eject", str(sd)], check=False)
+                if res.returncode != 0:
+                    print(f"[ERROR] failed to eject {sd} (exit code {res.returncode})", file=sys.stderr)
+                    return 1
                 print(f"Ejected {sd}")
     return 0
 

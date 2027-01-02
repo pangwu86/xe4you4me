@@ -39,7 +39,10 @@ from isp_overlay import (
     LAST_LV_SLOT_VA,
     SD_LOAD_STATE_VA,
     SD_LUT_POOL_VA,
+    SEL_ACT_MOVIE_LIB_VA,
+    SEL_ACT_STILL_LIB_VA,
     SEL_CUR_LIB_VA,
+    SEL_EDIT_MODE_VA,
     SEL_REC_BASE_VA,
     SEL_SHADOW_MAGIC,
     SEL_SHADOW_OFF,
@@ -640,8 +643,9 @@ def verify_all_unicorn(
     finally:
         uc.mem_write(0x03A8_D434, orig_disp)
 
-    def _gvff(gid: int, idx: int):
-        uc.mem_write(PB_STRUCT + 0x437, bytes([idx & 0xFF]))
+    def _gvff(gid: int, idx: int | None):
+        if idx is not None:
+            uc.mem_write(PB_STRUCT + 0x437, bytes([idx & 0xFF]))
         vals = []
         for fn_va, exp_kind in ((sd.GVFF_GET_W_VA, "w"), (sd.GVFF_GET_H_VA, "h"), (sd.GVFF_GET_KIND_VA, "k"), (sd.GVFF_GET_PTR_VA, "p")):
             uc.reg_write(UC_ARM_REG_R0, gid); uc.reg_write(UC_ARM_REG_SP, SP); uc.reg_write(UC_ARM_REG_LR, RET)
@@ -650,6 +654,9 @@ def verify_all_unicorn(
         return tuple(vals)
 
     # Stock badge ids 0xff0003a9..0xff0003ba redirect to our 36x36 OSD badges 0xff000ef2+k
+    # only in Playback mode (0x02e9), outside RAW Conversion (IN_RAW_DEV_VA==0), with non-NULL ptr.
+    uc.mem_write(r7.PLAYBACK_STATE_VA, struct.pack("<H", r7.PLAYBACK_MODE_VAL))
+    uc.mem_write(r7.IN_RAW_DEV_VA, bytes(4))
     for idx in range(16, 28):
         k = idx - 16
         osp = _gvff(r7.PB_OSD_GVFF_BASE + k, 0)
@@ -665,7 +672,20 @@ def verify_all_unicorn(
     for idx in list(range(0, 16)) + [0xFF]:
         assert _gvff(0xFF00_03A9, idx) == stock_badge, idx
     assert _gvff(0xFF00_1000, 16)[0] == 0 and _gvff(0xFF00_1000, 0)[0] == 0
-    print("  [PASS] Test 8b: playback predicate hook (custom 16..27 -> slot 14, stock parity) & custom 36x36 badge redirect")
+    # Negative guards: Live View, RAW Conversion, and NULL [0x018D_3A34] must NOT redirect/crash
+    uc.mem_write(r7.PLAYBACK_STATE_VA, struct.pack("<H", 0x02DF))
+    assert _gvff(0xFF00_03A9, 18) == stock_badge
+    uc.mem_write(r7.PLAYBACK_STATE_VA, struct.pack("<H", r7.PLAYBACK_MODE_VAL))
+    uc.mem_write(r7.IN_RAW_DEV_VA, struct.pack("<I", 1))
+    assert _gvff(0xFF00_03A9, 18) == stock_badge
+    uc.mem_write(r7.IN_RAW_DEV_VA, bytes(4))
+    uc.mem_write(0x018D_3A34, struct.pack("<I", 0))
+    assert _gvff(0xFF00_03A9, None) == stock_badge
+    # Restore state before Test 9
+    uc.mem_write(0x018D_3A34, struct.pack("<I", PB_STRUCT))
+    uc.mem_write(r7.PLAYBACK_STATE_VA, struct.pack("<H", 0x02DF))
+    uc.mem_write(r7.IN_RAW_DEV_VA, bytes(4))
+    print("  [PASS] Test 8b: playback predicate hook (custom 16..27 -> slot 14, stock parity) & guarded 36x36 badge redirect")
 
     # Test 9: 0x01ff25ac..0x01ff25bc hardware 3D LUT enable hook (slots 1..12)
     FRAME_SP = SP - 16
@@ -1013,39 +1033,113 @@ def verify_all_unicorn(
     uc.mem_write(ACTIVE_STILL_SLOT_VA, struct.pack("<III", 6, 6, 6))
     _call_rec(3, 7)
     assert struct.unpack("<III", uc.mem_read(ACTIVE_STILL_SLOT_VA, 12)) == (0, 0, 0)
-    # 5) Self copy (4 -> 4) and out-of-range library ids leave shadow/ACTIVE untouched
+    # 5) Self copy (4 -> 4, non-reset mode) and out-of-range library ids (9) leave shadow/ACTIVE untouched
     uc.mem_write(ACTIVE_STILL_SLOT_VA, struct.pack("<III", 2, 2, 2))
     uc.mem_write(rec4 + SEL_SHADOW_OFF, bytes([7, 7, 7, SEL_SHADOW_MAGIC]))
-    _call_rec(4, 4); _call_rec(8, 4); _call_rec(4, 8)
+    _call_rec(4, 4); _call_rec(9, 4); _call_rec(4, 9)
     assert bytes(uc.mem_read(rec4 + SEL_SHADOW_OFF, 4)) == bytes([7, 7, 7, SEL_SHADOW_MAGIC])
     assert struct.unpack("<III", uc.mem_read(ACTIVE_STILL_SLOT_VA, 12)) == (2, 2, 2)
-    # 6) Event 0x31 with a custom LUT key mirrors the new slots into the active library (cur < 7)
+    # 6) Event 0x31 with a custom LUT key in Edit mode (EDIT_MODE=1, CUR_LIB=1) mirrors only
+    #    the Still byte in rec[1] while preserving Movie/RAW bytes.
     rec1 = SEL_REC_BASE_VA + 1 * 0x400
-    uc.mem_write(rec1 + SEL_SHADOW_OFF, bytes(4))
-    uc.mem_write(SEL_CUR_LIB_VA, b"\x01")                 # cur = C2
+    uc.mem_write(rec1 + SEL_SHADOW_OFF, bytes([9, 8, 7, SEL_SHADOW_MAGIC]))
+    uc.mem_write(SEL_EDIT_MODE_VA, b"\x01")
+    uc.mem_write(SEL_CUR_LIB_VA, b"\x01")                 # edit cur = C2
+    uc.mem_write(SEL_ACT_STILL_LIB_VA, b"\x07")
+    uc.mem_write(SEL_ACT_MOVIE_LIB_VA, b"\x07")
     uc.mem_write(ACTIVE_STILL_SLOT_VA, struct.pack("<III", 1, 2, 3))
     uc.reg_write(UC_ARM_REG_R0, 0x31); uc.reg_write(UC_ARM_REG_R1, 0x042D); uc.reg_write(UC_ARM_REG_R2, 28)
     uc.reg_write(UC_ARM_REG_SP, SP); uc.reg_write(UC_ARM_REG_LR, RET)
     uc.emu_start(sd.SEND_EVENT_VA, sd.SEND_EVENT_VA + 4, count=2000)
     assert struct.unpack("<III", uc.mem_read(ACTIVE_STILL_SLOT_VA, 12)) == (4, 2, 3)
     assert uc.reg_read(UC_ARM_REG_R2) == 12
-    assert bytes(uc.mem_read(rec1 + SEL_SHADOW_OFF, 4)) == bytes([4, 2, 3, SEL_SHADOW_MAGIC])
-    # 7) cur == 7 (BASE/live) does not touch any library record block
-    uc.mem_write(rec0 := SEL_REC_BASE_VA, b"\x00" * 4)
-    rec0_shadow = bytes(uc.mem_read(rec0 + SEL_SHADOW_OFF, 4))
-    uc.mem_write(SEL_CUR_LIB_VA, b"\x07")
+    assert bytes(uc.mem_read(rec1 + SEL_SHADOW_OFF, 4)) == bytes([4, 8, 7, SEL_SHADOW_MAGIC])
+    # 6b) Shooting mode (EDIT_MODE=0) uses ACT_STILL (0x01AF3DA8) for 0x42d & ACT_MOVIE (0x01AF3DAA) for 0x430
+    uc.mem_write(SEL_EDIT_MODE_VA, b"\x00")
+    uc.mem_write(SEL_ACT_STILL_LIB_VA, b"\x01")
+    uc.mem_write(SEL_ACT_MOVIE_LIB_VA, b"\x02")
+    uc.mem_write(rec2 + SEL_SHADOW_OFF, bytes(4))  # unmarked -> initialized cleanly
     uc.reg_write(UC_ARM_REG_R0, 0x31); uc.reg_write(UC_ARM_REG_R1, 0x0430); uc.reg_write(UC_ARM_REG_R2, 27)
     uc.reg_write(UC_ARM_REG_SP, SP); uc.reg_write(UC_ARM_REG_LR, RET)
     uc.emu_start(sd.SEND_EVENT_VA, sd.SEND_EVENT_VA + 4, count=2000)
     assert struct.unpack("<III", uc.mem_read(ACTIVE_STILL_SLOT_VA, 12)) == (4, 3, 3)
+    assert bytes(uc.mem_read(rec2 + SEL_SHADOW_OFF, 4)) == bytes([0, 3, 0, SEL_SHADOW_MAGIC])
+    # 7) ACT_MOVIE == 7 (BASE/live) does not touch any library record block
+    rec0 = SEL_REC_BASE_VA
+    uc.mem_write(rec0 + SEL_SHADOW_OFF, bytes(4))
+    rec0_shadow = bytes(uc.mem_read(rec0 + SEL_SHADOW_OFF, 4))
+    uc.mem_write(SEL_ACT_MOVIE_LIB_VA, b"\x07")
+    uc.mem_write(SEL_ACT_STILL_LIB_VA, b"\x07")
+    uc.reg_write(UC_ARM_REG_R0, 0x31); uc.reg_write(UC_ARM_REG_R1, 0x0430); uc.reg_write(UC_ARM_REG_R2, 29)
+    uc.reg_write(UC_ARM_REG_SP, SP); uc.reg_write(UC_ARM_REG_LR, RET)
+    uc.emu_start(sd.SEND_EVENT_VA, sd.SEND_EVENT_VA + 4, count=2000)
+    assert struct.unpack("<III", uc.mem_read(ACTIVE_STILL_SLOT_VA, 12)) == (4, 5, 3)
     assert bytes(uc.mem_read(rec0 + SEL_SHADOW_OFF, 4)) == rec0_shadow
     # 8) Applying the saved library 5 (C6) restores the slots stored by step 2
     uc.mem_write(ACTIVE_STILL_SLOT_VA, struct.pack("<III", 0, 1, 0))
     _call_rec(5, 7)
     assert struct.unpack("<III", uc.mem_read(ACTIVE_STILL_SLOT_VA, 12)) == (1, 4, 0)
+    # 9) Reset opcodes (r0==r1, mode in 0x25/0x52/0x5e/0x5f) clear shadow & matching active slot
+    for rst_mode in (0x25, 0x52, 0x5E, 0x5F):
+        uc.mem_write(rec4 + SEL_SHADOW_OFF, bytes([6, 7, 2, SEL_SHADOW_MAGIC]))
+        uc.mem_write(SEL_ACT_STILL_LIB_VA, b"\x04")
+        uc.mem_write(SEL_ACT_MOVIE_LIB_VA, b"\x01")
+        uc.mem_write(ACTIVE_STILL_SLOT_VA, struct.pack("<III", 6, 8, 2))
+        _call_rec(4, 4, mode=rst_mode)
+        assert bytes(uc.mem_read(rec4 + SEL_SHADOW_OFF, 4)) == bytes(4), hex(rst_mode)
+        assert struct.unpack("<III", uc.mem_read(ACTIVE_STILL_SLOT_VA, 12)) == (0, 8, 2), hex(rst_mode)
+    # 10) Sentinel 8 resolves via EDIT_MODE/CUR_LIB or MODE_FLAG/ACT_*_LIB
+    uc.mem_write(rec5 + SEL_SHADOW_OFF, bytes([3, 4, 5, SEL_SHADOW_MAGIC]))
+    uc.mem_write(SEL_EDIT_MODE_VA, b"\x00")
+    uc.mem_write(r7.MODE_FLAG_VA, b"\x00")
+    uc.mem_write(SEL_ACT_STILL_LIB_VA, b"\x05")
+    uc.mem_write(ACTIVE_STILL_SLOT_VA, struct.pack("<III", 0, 0, 0))
+    _call_rec(8, 7)
+    assert struct.unpack("<III", uc.mem_read(ACTIVE_STILL_SLOT_VA, 12)) == (3, 4, 5)
+    uc.mem_write(rec4 + SEL_SHADOW_OFF, bytes(4))
+    uc.mem_write(SEL_EDIT_MODE_VA, b"\x01")
+    uc.mem_write(SEL_CUR_LIB_VA, b"\x04")
+    uc.mem_write(ACTIVE_STILL_SLOT_VA, struct.pack("<III", 2, 3, 1))
+    _call_rec(7, 8)
+    assert bytes(uc.mem_read(rec4 + SEL_SHADOW_OFF, 4)) == bytes([2, 3, 1, SEL_SHADOW_MAGIC])
+    # 11) lib_switch_sync (IMG6 0x01FA7938): restores Still/Movie slot or clears on BASE (7)
+    assert syms["hook_lib_switch_sync"] == 0x01FA7938
+    uc.mem_write(rec2 + SEL_SHADOW_OFF, bytes([2, 6, 4, SEL_SHADOW_MAGIC]))
+    uc.mem_write(r7.MODE_FLAG_VA, b"\x00")
+    uc.mem_write(ACTIVE_STILL_SLOT_VA, struct.pack("<III", 0, 0, 0))
+    uc.reg_write(UC_ARM_REG_R4, 2); uc.reg_write(UC_ARM_REG_R1, 99)
+    uc.reg_write(UC_ARM_REG_SP, SP); uc.reg_write(UC_ARM_REG_LR, RET)
+    uc.emu_start(0x01FA7938, 0x01FA793C, count=500)
+    assert uc.reg_read(UC_ARM_REG_R1) == 0
+    assert struct.unpack("<II", uc.mem_read(ACTIVE_STILL_SLOT_VA, 8)) == (2, 0)
+    uc.mem_write(r7.MODE_FLAG_VA, b"\x2d")
+    uc.reg_write(UC_ARM_REG_R4, 2); uc.reg_write(UC_ARM_REG_R1, 99)
+    uc.reg_write(UC_ARM_REG_SP, SP); uc.reg_write(UC_ARM_REG_LR, RET)
+    uc.emu_start(0x01FA7938, 0x01FA793C, count=500)
+    assert struct.unpack("<II", uc.mem_read(ACTIVE_STILL_SLOT_VA, 8)) == (2, 6)
+    uc.reg_write(UC_ARM_REG_R4, 7)
+    uc.reg_write(UC_ARM_REG_SP, SP); uc.reg_write(UC_ARM_REG_LR, RET)
+    uc.emu_start(0x01FA7938, 0x01FA793C, count=500)
+    assert struct.unpack("<II", uc.mem_read(ACTIVE_STILL_SLOT_VA, 8)) == (2, 0)
+    uc.mem_write(r7.MODE_FLAG_VA, b"\x00")
+    # 12) boot_lib_sync (IMG6 0x01F9C6A0): writes [0x01AF3DA8] and restores all 3 slots from shadow
+    assert syms["hook_boot_lib_sync"] == 0x01F9C6A0
+    uc.mem_write(rec5 + SEL_SHADOW_OFF, bytes([1, 5, 3, SEL_SHADOW_MAGIC]))
+    uc.mem_write(ACTIVE_STILL_SLOT_VA, struct.pack("<III", 0, 0, 0))
+    uc.mem_write(SEL_ACT_STILL_LIB_VA, b"\x07")
+    uc.reg_write(UC_ARM_REG_R0, 5); uc.reg_write(UC_ARM_REG_R3, 0x01AF_35A8)
+    uc.reg_write(UC_ARM_REG_SP, SP); uc.reg_write(UC_ARM_REG_LR, RET)
+    uc.emu_start(0x01F9C6A0, 0x01F9C6A4, count=500)
+    assert uc.mem_read(SEL_ACT_STILL_LIB_VA, 1) == b"\x05"
+    assert struct.unpack("<III", uc.mem_read(ACTIVE_STILL_SLOT_VA, 12)) == (1, 5, 3)
+    # Restore SEL_EDIT_MODE_VA=0, SEL_ACT_*=0 for subsequent tests
+    uc.mem_write(SEL_EDIT_MODE_VA, b"\x00")
+    uc.mem_write(SEL_ACT_STILL_LIB_VA, b"\x00")
+    uc.mem_write(SEL_ACT_MOVIE_LIB_VA, b"\x00")
+    uc.mem_write(SEL_CUR_LIB_VA, b"\x00")
     assert syms["hook_rec_sync"] == 0x0113D9B4
     uc.mem_write(0x0113D9B8, saved_body)
-    print("  [PASS] Test 17b: C1..C7 library shadow sync (apply/save/copy/clear/self/event/cur=7)")
+    print("  [PASS] Test 17b: C1..C7 library shadow sync (apply/save/copy/clear/reset/sentinel-8/edit-vs-shoot/switch/boot)")
 
     # Test 17c: Aspect 0/4/5 runtime keep + flash-image-only clamp (r16):
     #   Runtime keeps 4:3/65:24/5:4 (aspect codes 0/4/5); the old RAM-shadow seal hooks are gone
@@ -1120,56 +1214,99 @@ def verify_all_unicorn(
     assert uc.mem_read(IMG + 0x3C4, 1) == b"\x02"
     print("  [PASS] Test 17c: aspect 0/4/5 kept at runtime; flash images (records staging + 0x184C2CC base image +0x3C4) clamped to 2")
 
-    # Test 17d: Playback INFO ratio + pixel-size line (r18): stock 0x03a919d0 only let the
-    #     plain "WxH" widget appear for images wider than 16:9 (XPan), and 0x03a918b0 built
-    #     only "WxH".  Now 0x03a919d0 returns 1 for every image, 0x03a91904 is hooked to
-    #     pb_res_prefix which prepends "<ratio> " from the playback aspect state into the
-    #     0x0387EC50 buffer -> "3:2 6240x4160" / "65:24 6240x2304" / ...
+    # Test 17d: Playback INFO ratio + pixel-size line:
+    #   - Removed dead 0x03aab260 pb_ratio_prefix hook (overwritten by strcpy in 0x03aab38c).
+    #   - 0x03a919d0 itself and touch-bar callers (0x03c63394/0x03c65af0) stay stock;
+    #     the 4 info-bar builders branch to pb_show_res_tramp -> SLOT_A pb_show_res, which
+    #     preserves still-photo & UI-mode guards while dropping the >16:9 wide-only filter.
+    #   - 0x03a91904 hooks to pb_res_prefix, deriving aspect ratio from the playback photo's
+    #     own pixel dimensions [[0x018D3A34]+0x40C/+0x40E] (independent of [[0x01A425D0]+0x70]).
+    assert "pb_ratio_prefix" not in syms and "pb_ratio_tramp" not in syms and "hook_pb_ratio_prefix" not in syms
+    assert bytes(uc.mem_read(0x03AAB260, 4)) == origs[7][0x03AAB260 - B7 : 0x03AAB260 - B7 + 4]
     assert syms["hook_pb_show_res"] == 0x03AEC4E4 and syms["hook_pb_res_prefix"] == 0x03A91904
-    # 0x03a919d0 itself stays stock (touch-bar callers use it to gate the Play button);
-    # only the four info-bar call sites are forced to "mov r0, #1".
     assert bytes(uc.mem_read(0x03A919D0, 8)) == origs[7][0x03A919D0 - B7 : 0x03A919D0 - B7 + 8]
     for site in (0x03AEC4E4, 0x03AF2160, 0x03AF7674, 0x03AFD374):
-        assert bytes(uc.mem_read(site, 4)) == asm("mov r0, #1", site), hex(site)
+        assert bytes(uc.mem_read(site, 4)) == asm(f"bl {syms['pb_show_res_tramp']:#x}", site), hex(site)
     for site in (0x03C63394, 0x03C65AF0):
         assert bytes(uc.mem_read(site, 4)) == asm(f"bl {0x03A919D0:#x}", site), hex(site)
     assert uc.mem_read(0x03A91904, 4) == asm(f"b {syms['pb_res_tramp']:#x}", 0x03A91904)[:4]
     assert uc.mem_read(syms["pb_res_tramp"], 4) == asm(f"b {syms['pb_res_prefix']:#x}", syms["pb_res_tramp"])[:4]
-    # aspect state used by the playback text provider: [[0x01A425D0]+0x70]
+    assert uc.mem_read(syms["pb_show_res_tramp"], 4) == asm(f"b {syms['pb_show_res']:#x}", syms["pb_show_res_tramp"])[:4]
+
+    # Verify pb_show_res guards via pb_show_res_tramp
+    UI_CTX = 0x0800_B000  # UI_CTX + 0x913B = 0x0801_413B (inside mapped 0x0800_0000..0x0802_0000)
+    uc.mem_write(0x018D_3A34, struct.pack("<I", PB_STRUCT))
+    uc.mem_write(0x018D_08B8, struct.pack("<I", UI_CTX))
+
+    def _run_show_res(pb_ptr: int, b0: int, ui_13b: int, ftype: int, w: int, h: int) -> int:
+        uc.mem_write(0x018D_3A34, struct.pack("<I", pb_ptr))
+        if pb_ptr:
+            uc.mem_write(pb_ptr, bytes([b0]))
+            uc.mem_write(pb_ptr + 0x5F4, struct.pack("<H", ftype))
+            uc.mem_write(pb_ptr + 0x40C, struct.pack("<HH", w, h))
+        uc.mem_write(UI_CTX + 0x913B, bytes([ui_13b]))
+        uc.reg_write(UC_ARM_REG_SP, SP); uc.reg_write(UC_ARM_REG_LR, RET)
+        uc.emu_start(syms["pb_show_res_tramp"], RET, count=200)
+        assert uc.reg_read(UC_ARM_REG_PC) == RET
+        return uc.reg_read(UC_ARM_REG_R0)
+
+    # All 6 aspect ratios pass when valid still photo
+    for w, h in ((5536, 4152), (6240, 4160), (6240, 3512), (4160, 4160), (6240, 2304), (5200, 4160)):
+        assert _run_show_res(PB_STRUCT, 0, 0, 0x16, w, h) == 1, (w, h)
+    # Stock still/UI guards return 0
+    assert _run_show_res(0, 0, 0, 0x16, 6240, 4160) == 0
+    assert _run_show_res(PB_STRUCT, 4, 0, 0x16, 6240, 4160) == 0
+    assert _run_show_res(PB_STRUCT, 1, 0, 0x16, 6240, 4160) == 0
+    assert _run_show_res(PB_STRUCT, 0, 0x29, 0x16, 6240, 4160) == 0
+    assert _run_show_res(PB_STRUCT, 0, 0, 0x30, 6240, 4160) == 0
+    assert _run_show_res(PB_STRUCT, 0, 0, 0x16, 0, 4160) == 0
+    assert _run_show_res(PB_STRUCT, 0, 0, 0x16, 6240, 0) == 0
+
+    # Verify pb_res_prefix derives ratio from photo pixels [[0x018D3A34]+0x40C/+0x40E], NOT shooting aspect
     PSTATE = 0x01A4_2100
     uc.mem_write(0x01A4_25D0, struct.pack("<I", PSTATE))
+    uc.mem_write(0x018D_3A34, struct.pack("<I", PB_STRUCT))
     FP = SP + 0x10
-    for asp, dims, exp in (
-        (0, b"5536x4152", b"4:3 5536x4152"),
-        (1, b"6240x4160", b"3:2 6240x4160"),
-        (2, b"6240x3512", b"16:9 6240x3512"),
-        (3, b"4160x4160", b"1:1 4160x4160"),
-        (4, b"6240x2304", b"65:24 6240x2304"),
-        (5, b"5200x4160", b"5:4 5200x4160"),
+    for shoot_asp, w, h, dims, exp in (
+        (1, 5536, 4152, b"5536x4152", b"4:3 5536x4152"),
+        (2, 6240, 4160, b"6240x4160", b"3:2 6240x4160"),
+        (0, 6240, 3512, b"6240x3512", b"16:9 6240x3512"),
+        (4, 4160, 4160, b"4160x4160", b"1:1 4160x4160"),
+        (1, 6240, 2304, b"6240x2304", b"65:24 6240x2304"),
+        (2, 5200, 4160, b"5200x4160", b"5:4 5200x4160"),
+        (2, 4160, 6240, b"4160x6240", b"3:2 4160x6240"),    # portrait 3:2
+        (1, 2304, 6240, b"2304x6240", b"65:24 2304x6240"),  # portrait 65:24
+        (1, 6240, 1000, b"6240x1000", b"6240x1000"),        # non-standard ratio -> unprefixed
+        (1, 6240, 2304, b"", b""),                          # empty buffer -> stays empty
     ):
-        uc.mem_write(0x0387_EC50, dims + bytes(0x30 - len(dims)))
+        uc.mem_write(0x0387_EC50, dims + bytes(0x32 - len(dims)))
         uc.mem_write(PSTATE, bytes(0x100))
-        uc.mem_write(PSTATE + 0x70, bytes([asp]))
+        uc.mem_write(PSTATE + 0x70, bytes([shoot_asp]))
+        uc.mem_write(PB_STRUCT + 0x40C, struct.pack("<HH", w, h))
         uc.mem_write(SP, bytes(0x20))
         uc.mem_write(FP, struct.pack("<I", RET))
         uc.reg_write(UC_ARM_REG_FP, FP)
         uc.reg_write(UC_ARM_REG_SP, SP)
         uc.emu_start(syms["pb_res_prefix"], RET, count=2000)
         assert uc.reg_read(UC_ARM_REG_PC) == RET and uc.reg_read(UC_ARM_REG_R0) == 0x0387_EC50
-        out = bytes(uc.mem_read(0x0387_EC50, 0x30)).split(b"\0", 1)[0]
-        assert out == exp, (asp, out)
-    # empty context (no image) stays empty; unknown aspect falls back to 3:2
-    for asp, dims, exp in ((4, b"", b""), (0xFF, b"6240x2304", b"3:2 6240x2304")):
-        uc.mem_write(0x0387_EC50, dims + bytes(0x30 - len(dims)))
-        uc.mem_write(PSTATE, bytes(0x100))
-        uc.mem_write(PSTATE + 0x70, bytes([asp]))
-        uc.mem_write(SP, bytes(0x20))
-        uc.mem_write(FP, struct.pack("<I", RET))
-        uc.reg_write(UC_ARM_REG_FP, FP)
-        uc.reg_write(UC_ARM_REG_SP, SP)
-        uc.emu_start(syms["pb_res_prefix"], RET, count=2000)
-        assert bytes(uc.mem_read(0x0387_EC50, 0x30)).split(b"\0", 1)[0] == exp, (asp, exp)
-    print("  [PASS] Test 17d: playback WxH line forced for all aspects & prefixed with ratio (6 ratios + empty/fallback)")
+        out = bytes(uc.mem_read(0x0387_EC50, 0x32)).split(b"\0", 1)[0]
+        assert out == exp, (w, h, shoot_asp, out, exp)
+    # NULL [0x018D3A34] and overflow guard (48-byte string + 6-byte prefix >= 50) stay unchanged
+    uc.mem_write(0x018D_3A34, struct.pack("<I", 0))
+    uc.mem_write(0x0387_EC50, b"6240x4160" + bytes(0x32 - 9))
+    uc.mem_write(FP, struct.pack("<I", RET))
+    uc.reg_write(UC_ARM_REG_FP, FP); uc.reg_write(UC_ARM_REG_SP, SP)
+    uc.emu_start(syms["pb_res_prefix"], RET, count=2000)
+    assert bytes(uc.mem_read(0x0387_EC50, 0x32)).split(b"\0", 1)[0] == b"6240x4160"
+    uc.mem_write(0x018D_3A34, struct.pack("<I", PB_STRUCT))
+    uc.mem_write(PB_STRUCT + 0x40C, struct.pack("<HH", 6240, 2304))
+    long_dims = b"9" * 46
+    uc.mem_write(0x0387_EC50, long_dims + bytes(0x32 - len(long_dims)))
+    uc.mem_write(FP, struct.pack("<I", RET))
+    uc.reg_write(UC_ARM_REG_FP, FP); uc.reg_write(UC_ARM_REG_SP, SP)
+    uc.emu_start(syms["pb_res_prefix"], RET, count=2000)
+    assert bytes(uc.mem_read(0x0387_EC50, 0x32)).split(b"\0", 1)[0] == long_dims
+    print("  [PASS] Test 17d: playback WxH guarded (touch bar stock), photo-dimension ratio prefix (portrait/non-std/NULL/overflow safe)")
 
     # Test 18: On-camera SD /LUTS/*.cube dynamic loader (retry, empty, 5 mixed <=2 LSB, 12-file cap at 10)
     uc.mem_write(scl.FS_TASK_TID_VA, b"\x07")
@@ -1339,6 +1476,37 @@ def verify_all_unicorn(
         uc.reg_write(UC_ARM_REG_SP, SP); uc.reg_write(UC_ARM_REG_LR, RET)
         uc.emu_start(sd.LANG_RESOLVE_FN_VA, RET, count=1000)
         assert _read_u16_str(uc, uc.reg_read(UC_ARM_REG_R0)) == want, want
+
+    # 18c4: Truncated UTF-8 multi-byte sequence at 60-byte capture boundary stops cleanly without over-reading
+    trunc_title = "A" * 19 + "汉" * 14  # 19 + 42 = 61 B -> byte 60 splits the 14th 3-byte CJK char
+    trunc_desc = "B" * 20 + "字" * 14   # 20 + 42 = 62 B -> byte 60 splits the 14th 3-byte CJK char
+    files_trunc = [
+        ("08_tr.cube", 0x20, _make_cube(2, lambda r, g, b: (r, g, b), title=trunc_title, description=trunc_desc)),
+    ]
+    uc.mem_write(SD_LOAD_STATE_VA, bytes(4))
+    assert _run_loader(files_trunc, mounted=4) == (2, 1)
+    for rid, exp_s in (
+        (r7.STR_NAME_BASE_RID + 2, "A" * 19 + "汉" * 9),  # capped at 28 UTF-16 units
+        (r7.STR_DESC_BASE_RID + 2, "B" * 20 + "字" * 8),  # capped at 28 UTF-16 units
+    ):
+        uc.reg_write(UC_ARM_REG_R0, rid); uc.reg_write(UC_ARM_REG_R1, 0)
+        uc.reg_write(UC_ARM_REG_SP, SP); uc.reg_write(UC_ARM_REG_LR, RET)
+        uc.emu_start(sd.LANG_RESOLVE_FN_VA, RET, count=1000)
+        assert _read_u16_str(uc, uc.reg_read(UC_ARM_REG_R0)) == exp_s
+    # Direct utf8_to_utf16 check for mid-sequence NUL right after 2-byte/3-byte lead (must not read past NUL)
+    SRC_U8 = 0x0800_E000
+    DST_U16 = 0x0800_E040
+    for payload_b, sentinel, exp_s in (
+        (b"ok\xc3", b"XYZ\0", "ok"),
+        (b"hi\xe6\xb1", b"XYZ\0", "hi"),
+        (b"a\xe6b", b"c\0", "a?b"),
+    ):
+        uc.mem_write(SRC_U8, payload_b + b"\x00" + sentinel)
+        uc.mem_write(DST_U16, b"\xaa" * 32)
+        uc.reg_write(UC_ARM_REG_R0, DST_U16); uc.reg_write(UC_ARM_REG_R1, SRC_U8); uc.reg_write(UC_ARM_REG_R2, 28)
+        uc.reg_write(UC_ARM_REG_SP, SP); uc.reg_write(UC_ARM_REG_LR, RET)
+        uc.emu_start(syms["utf8_to_utf16"], RET, count=500)
+        assert _read_u16_str(uc, DST_U16) == exp_s, (payload_b, _read_u16_str(uc, DST_U16))
 
     # 18d: 12 valid .cube files cap cleanly at 10 (IDs 4..13)
     files_12 = [(f"{i:02d}_lut.cube", 0x20, _make_cube(2, lambda r, g, b: (r, g, b))) for i in range(12)]

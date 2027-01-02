@@ -79,7 +79,10 @@ assert CUSTOM_LUT_COUNT_VA + 20 == IN_RAW_DEV_VA
 # (= 0x01A4678C + 0x7BDC, bank-0 field-engine record area).  Stock fields only reach K=0x330,
 # so +0x3E0..+0x3E3 is unused and travels with the whole 0x400-byte NVRAM block I/O unchanged.
 SEL_REC_BASE_VA = 0x01A4_E368       # record block of library slot 0
-SEL_CUR_LIB_VA = 0x01AF_3DA1        # 0x01AF35A8 + 0x7F9: active library (0=C1..6=C7, 7=BASE/live)
+SEL_CUR_LIB_VA = 0x01AF_3DA1        # 0x01AF35A8 + 0x7F9: Edit Custom Setting menu slot (0=C1..6=C7, 7=BASE)
+SEL_EDIT_MODE_VA = 0x01AF_3DA6      # 0x01AF35A8 + 0x7FE: 1 while inside Edit/Save Custom Setting menu
+SEL_ACT_STILL_LIB_VA = 0x01AF_3DA8  # 0x01AF35A8 + 0x800: active Still custom bank (0=C1..6=C7, 7=BASE)
+SEL_ACT_MOVIE_LIB_VA = 0x01AF_3DAA  # 0x01AF35A8 + 0x802: active Movie custom bank (0=C1..6=C7, 7=BASE)
 SEL_SHADOW_OFF = 0x3E0              # +0x3E0 still slot, +1 movie slot, +2 raw slot, +3 marker
 SEL_SHADOW_MAGIC = 0xA5
 
@@ -298,24 +301,78 @@ def apply_r7_overlay(
 
     # 1e. Custom-setting library (C1..C7) LUT-slot shadow sync.  Stock copies all ~250 per-library
     #     fields through 0x0113D9B4, called as 0x1021260(src_lib, dst_lib, sub, mode) where library
-    #     slots 0..6 = C1..C7 and 7 = live/BASE.  We mirror the active custom-LUT slots
-    #     (still/movie/raw) in the unused tail of each 0x400-byte record block so that applying a
-    #     library (dst=7) restores its LUT slot and saving into a library (dst<7) stores the
-    #     current one; library-to-library copies carry the shadow along with the stock fields.
+    #     slots 0..6 = C1..C7, 7 = live/BASE, and 8 = sentinel for the active library.  We mirror
+    #     the active custom-LUT slots (still/movie/raw) in the unused tail of each 0x400-byte record
+    #     block so that applying a library (dst=7) restores its LUT slot, saving into a library
+    #     (dst<7) stores the current one, library-to-library copies carry the shadow, and reset/init
+    #     opcodes (r0==r1, mode in {0x25,0x52,0x5e,0x5f}) clear it.
     buf.extend(bytes((-len(buf)) % 8))
     rec_sync_va = SLOT_A_BASE + len(buf)
     rec_sync_code = asm(f"""
         push   {{r0-r12, lr}}
         mov    r4, r0
         mov    r5, r1
+        mov    r6, r3
+        cmp    r4, #8
+        bne    rs_chk_r5
+        {load_imm('r7', SEL_EDIT_MODE_VA)}
+        ldrb   r4, [r7]
+        cmp    r4, #1
+        {load_imm('r7', SEL_CUR_LIB_VA)}
+        ldrbeq r4, [r7]
+        beq    rs_chk_r5
+        {load_imm('r7', r7.MODE_FLAG_VA)}
+        ldrb   r4, [r7]
+        cmp    r4, #0x2d
+        {load_imm('r7', SEL_ACT_MOVIE_LIB_VA)}
+        ldrbeq r4, [r7]
+        {load_imm('r7', SEL_ACT_STILL_LIB_VA)}
+        ldrbne r4, [r7]
+      rs_chk_r5:
+        cmp    r5, #8
+        bne    rs_chk_rng
+        {load_imm('r7', SEL_EDIT_MODE_VA)}
+        ldrb   r5, [r7]
+        cmp    r5, #1
+        {load_imm('r7', SEL_CUR_LIB_VA)}
+        ldrbeq r5, [r7]
+        beq    rs_chk_rng
+        {load_imm('r7', r7.MODE_FLAG_VA)}
+        ldrb   r5, [r7]
+        cmp    r5, #0x2d
+        {load_imm('r7', SEL_ACT_MOVIE_LIB_VA)}
+        ldrbeq r5, [r7]
+        {load_imm('r7', SEL_ACT_STILL_LIB_VA)}
+        ldrbne r5, [r7]
+      rs_chk_rng:
         cmp    r4, #8
         bhs    rs_done
         cmp    r5, #8
         bhs    rs_done
-        cmp    r4, r5
-        beq    rs_done
         {load_imm('r7', SEL_REC_BASE_VA)}
         {load_imm('r8', ACTIVE_STILL_SLOT_VA)}
+        cmp    r4, r5
+        bne    rs_diff
+        cmp    r6, #0x25
+        cmpne  r6, #0x52
+        cmpne  r6, #0x5e
+        cmpne  r6, #0x5f
+        bne    rs_done
+        cmp    r5, #7
+        beq    rs_clear
+        add    r9, r7, r5, lsl #10
+        mov    r10, #0
+        str    r10, [r9, #{SEL_SHADOW_OFF}]
+        {load_imm('r11', SEL_ACT_STILL_LIB_VA)}
+        ldrb   r12, [r11]
+        cmp    r12, r5
+        streq  r10, [r8, #0]
+        {load_imm('r11', SEL_ACT_MOVIE_LIB_VA)}
+        ldrb   r12, [r11]
+        cmp    r12, r5
+        streq  r10, [r8, #4]
+        b      rs_done
+      rs_diff:
         cmp    r5, #7
         bne    rs_dst_lib
         add    r9, r7, r4, lsl #10
@@ -363,10 +420,78 @@ def apply_r7_overlay(
     assert len(buf) <= r7.SLOT_A_MAX
     syms["rec_sync"] = rec_sync_va
 
+    # 1e2. Custom-setting bank switch (IMG6 0x01FA7938, right after storing r4 -> [0x01AF3DA8/+0x802]).
+    #      Restores the Still/Movie active LUT slot from the selected bank's shadow (or clears to 0
+    #      when switching to BASE or an unmarked library).
+    buf.extend(bytes((-len(buf)) % 8))
+    lib_switch_sync_va = SLOT_A_BASE + len(buf)
+    lib_switch_sync_code = asm(f"""
+        push   {{r0, r2, r3, lr}}
+        {load_imm('r3', r7.MODE_FLAG_VA)}
+        ldrb   r2, [r3]
+        cmp    r2, #0x2d
+        moveq  r2, #1
+        movne  r2, #0
+        cmp    r4, #7
+        bhs    lss_zero
+        {load_imm('r3', SEL_REC_BASE_VA)}
+        add    r3, r3, r4, lsl #10
+        ldrb   r0, [r3, #{SEL_SHADOW_OFF + 3}]
+        cmp    r0, #{SEL_SHADOW_MAGIC}
+        bne    lss_zero
+        add    r3, r3, r2
+        ldrb   r0, [r3, #{SEL_SHADOW_OFF}]
+        b      lss_store
+      lss_zero:
+        mov    r0, #0
+      lss_store:
+        {load_imm('r3', ACTIVE_STILL_SLOT_VA)}
+        cmp    r2, #0
+        streq  r0, [r3, #0]
+        strne  r0, [r3, #4]
+        pop    {{r0, r2, r3, lr}}
+        mov    r1, #0
+        bx     lr
+    """, lib_switch_sync_va)
+    buf.extend(lib_switch_sync_code)
+
+    # 1e3. Boot-time active custom bank restore (IMG6 0x01F9C6A0: `strb r0, [r3, #0x800]`).
+    #      Restores ACTIVE_STILL/MOVIE/RAW_SLOT_VA from the booted C1..C7 library shadow so a
+    #      camera powered on while already in C1..C7 starts with its saved custom LUT slots active.
+    buf.extend(bytes((-len(buf)) % 8))
+    boot_lib_sync_va = SLOT_A_BASE + len(buf)
+    boot_lib_sync_code = asm(f"""
+        strb   r0, [r3, #0x800]
+        push   {{r1, r2, r3, lr}}
+        cmp    r0, #7
+        bhs    bls_done
+        {load_imm('r2', SEL_REC_BASE_VA)}
+        add    r2, r2, r0, lsl #10
+        ldrb   r1, [r2, #{SEL_SHADOW_OFF + 3}]
+        cmp    r1, #{SEL_SHADOW_MAGIC}
+        bne    bls_done
+        {load_imm('r3', ACTIVE_STILL_SLOT_VA)}
+        ldrb   r1, [r2, #{SEL_SHADOW_OFF}]
+        str    r1, [r3, #0]
+        ldrb   r1, [r2, #{SEL_SHADOW_OFF + 1}]
+        str    r1, [r3, #4]
+        ldrb   r1, [r2, #{SEL_SHADOW_OFF + 2}]
+        str    r1, [r3, #8]
+      bls_done:
+        pop    {{r1, r2, r3, lr}}
+        bx     lr
+    """, boot_lib_sync_va)
+    buf.extend(boot_lib_sync_code)
+    buf.extend(bytes((-len(buf)) % 64))
+    assert SLOT_A_BASE + len(buf) <= r7.SLOT_A_STATIC_CEIL, hex(SLOT_A_BASE + len(buf))
+    assert len(buf) <= r7.SLOT_A_MAX
+    syms["lib_switch_sync"] = lib_switch_sync_va
+    syms["boot_lib_sync"] = boot_lib_sync_va
+
     # 1f. SEND_EVENT (0x0114491c) hook body: event 0x31 for Still (0x42d/0x42f) / Movie (0x430/0x433)
     #     maps custom keys 25..36 to a LUT slot, stores it in CTRL, hands stock value 12 to the
-    #     field engine, and mirrors the active slots into the current custom library's shadow.
-    #     Body lives in SLOT_A so the IMG5 code cave does not grow.
+    #     field engine, and mirrors ONLY the changed mode byte (still=+0, movie=+1) into the
+    #     appropriate custom library shadow (CUR_LIB when EDIT_MODE==1, else ACT_STILL/ACT_MOVIE).
     buf.extend(bytes((-len(buf)) % 8))
     set_event_va = SLOT_A_BASE + len(buf)
     set_event_code = asm(f"""
@@ -383,9 +508,11 @@ def apply_r7_overlay(
         movwne ip, #0x0433
         cmpne  r1, ip
         bne    ev_cont
+        mov    r6, #1
         {load_imm('lr', ACTIVE_MOVIE_SLOT_VA)}
         b      ev_apply
       ev_still:
+        mov    r6, #0
         {load_imm('lr', ACTIVE_STILL_SLOT_VA)}
       ev_apply:
         {load_imm('ip', CUSTOM_LUT_COUNT_VA)}
@@ -401,21 +528,32 @@ def apply_r7_overlay(
         movhi  r4, #0
         str    r4, [lr]
         movls  r2, #12
-        {load_imm('r4', SEL_CUR_LIB_VA)}
-        ldrb   r4, [r4]
-        cmp    r4, #7
+        {load_imm('r5', SEL_EDIT_MODE_VA)}
+        ldrb   r7, [r5]
+        cmp    r7, #1
+        {load_imm('r5', SEL_CUR_LIB_VA)}
+        ldrbeq r7, [r5]
+        beq    ev_bank_ok
+        cmp    r6, #0
+        {load_imm('r5', SEL_ACT_STILL_LIB_VA)}
+        ldrbeq r7, [r5]
+        {load_imm('r5', SEL_ACT_MOVIE_LIB_VA)}
+        ldrbne r7, [r5]
+      ev_bank_ok:
+        cmp    r7, #7
         bhs    ev_cont
         {load_imm('r5', SEL_REC_BASE_VA)}
-        add    r5, r5, r4, lsl #10
-        {load_imm('r6', ACTIVE_STILL_SLOT_VA)}
-        ldr    r7, [r6, #0]
-        strb   r7, [r5, #{SEL_SHADOW_OFF}]
-        ldr    r7, [r6, #4]
-        strb   r7, [r5, #{SEL_SHADOW_OFF + 1}]
-        ldr    r7, [r6, #8]
-        strb   r7, [r5, #{SEL_SHADOW_OFF + 2}]
+        add    r5, r5, r7, lsl #10
+        ldrb   r7, [r5, #{SEL_SHADOW_OFF + 3}]
+        cmp    r7, #{SEL_SHADOW_MAGIC}
+        beq    ev_shadow_ok
+        mov    r7, #0
+        str    r7, [r5, #{SEL_SHADOW_OFF}]
         mov    r7, #{SEL_SHADOW_MAGIC}
         strb   r7, [r5, #{SEL_SHADOW_OFF + 3}]
+      ev_shadow_ok:
+        add    r5, r5, r6
+        strb   r4, [r5, #{SEL_SHADOW_OFF}]
       ev_cont:
         b      {sd.SEND_EVENT_VA + 4:#x}
     """, set_event_va)
@@ -522,13 +660,10 @@ def apply_r7_overlay(
     syms["stage_clamp"] = stage_clamp_va
     syms["base_img_clamp"] = base_img_clamp_va
 
-    # 1h. Playback INFO resolution text prefix: "3:2 6240x4160(26M)" / "65:24 6240x2304(14M)".
-    #     The playback info text provider 0x03aab404 -> 0x03aab1e4 appends "WxH(NM)" to the text
-    #     builder; 0x03aab260 (`mov r5, r1`) is patched (in 7b2) to branch to an IMG6 trampoline
-    #     that branches here to pb_ratio_prefix.  It reads the context aspect byte
-    #     [[0x01a425d0]+0x70] (0=4:3, 1=3:2, 2=16:9, 3=1:1, 4=65:24, 5=5:4), appends the matching
-    #     "<ratio> " string (8-byte stride table below, indexed directly by aspect) to the builder
-    #     via 0x03dd7f18, then resumes the stock formatter at 0x03aab264.
+    # 1h. Playback INFO aspect-ratio string table ("4:3 ", "3:2 ", "16:9 ", "1:1 ", "65:24 ", "5:4 ").
+    #     The former 0x03aab260 pb_ratio_prefix hook was removed because 0x03aab38c calls strcpy
+    #     (0x03dd81c0) and overwrites the prepended ratio; the default playback info bar uses
+    #     0x03a918b0 -> pb_res_prefix (section 1i) instead.
     buf.extend(bytes((-len(buf)) % 8))
     pb_ratio_str_va = SLOT_A_BASE + len(buf)
     ratio_names = ["4:3 ", "3:2 ", "16:9 ", "1:1 ", "65:24 ", "5:4 "]
@@ -536,32 +671,8 @@ def apply_r7_overlay(
     assert len(ratio_blob) == 48, len(ratio_blob)
     buf.extend(ratio_blob)
     buf.extend(bytes((-len(buf)) % 8))
-    pb_ratio_prefix_va = SLOT_A_BASE + len(buf)
-    pb_ratio_prefix_code = asm(f"""
-      pb_ratio_prefix:
-        mov    r5, r1
-        movw   r3, #0x25d0
-        movt   r3, #0x1a4
-        ldr    r3, [r3]
-        ldrb   r2, [r3, #0x70]
-        cmp    r2, #5
-        movhi  r2, #1
-        movw   r3, #{pb_ratio_str_va & 0xFFFF}
-        movt   r3, #{pb_ratio_str_va >> 16}
-        add    r1, r3, r2, lsl #3
-        mov    r0, r5
-        movw   ip, #0x7f18
-        movt   ip, #0x3dd
-        blx    ip
-        movw   ip, #0xb264
-        movt   ip, #0x3aa
-        bx     ip
-    """, pb_ratio_prefix_va)
-    buf.extend(pb_ratio_prefix_code)
-    buf.extend(bytes((-len(buf)) % 8))
 
-    # ctx_film (formerly the last 52 B IMG6 stub) moves to SLOT_A so its IMG6 space can host the
-    # 4-byte IMG7->SLOT_A trampoline for pb_ratio_prefix (IMG7 cannot branch to SLOT_A directly).
+    # ctx_film (formerly the last 52 B IMG6 stub) lives in SLOT_A to keep IMG6 free.
     ctx_film_va = SLOT_A_BASE + len(buf)
     ctx_film_code = asm(f"""
         sub   ip, r1, #25
@@ -583,12 +694,13 @@ def apply_r7_overlay(
     buf.extend(bytes((-len(buf)) % 8))
 
     # 1i. Playback INFO plain "WxH" formatter prefix (the path actually shown on the default
-    #     playback info bar).  0x03a918b0 builds "WxH" into buffer 0x0387ec50 from the image
-    #     dimensions at [[0x018d3a34]+0x40c/+0x40e]; 0x03a91904 is its single epilogue
-    #     (movw r0,#0xec50; movt r0,#0x387; sub sp,fp,#0x10; pop {r4,r5,r6,fp,pc}).
-    #     Hook 0x03a91904 (patched in 7b2 via a 4-byte IMG6 trampoline) to prepend the aspect
-    #     ratio from [[0x01a425d0]+0x70] using the same 8-byte stride table at pb_ratio_str,
-    #     producing "65:24 6240x2304" / "3:2 6240x4160" / ...; empty buffer stays empty.
+    #     playback info bar).  0x03a918b0 builds "WxH" into the 50-byte buffer 0x0387ec50 from
+    #     the playback photo dimensions at [[0x018d3a34]+0x40c/+0x40e]; 0x03a91904 is its single
+    #     epilogue (movw r0,#0xec50; movt r0,#0x387; sub sp,fp,#0x10; pop {r4,r5,r6,fp,pc}).
+    #     Hook 0x03a91904 (via a 4-byte IMG6 trampoline) to compute long*1000/short directly from
+    #     the playback photo's own dimensions (independent of shooting aspect [[0x01a425d0]+0x70]
+    #     and handling both landscape and portrait), and prepend "<ratio> " using pb_ratio_str.
+    #     Non-standard ratios, empty buffers, NULL pointers, or lengths >= 50 stay untouched.
     pb_res_prefix_va = SLOT_A_BASE + len(buf)
     pb_res_prefix_code = asm(f"""
       pb_res_prefix:
@@ -597,12 +709,56 @@ def apply_r7_overlay(
         ldrb   r5, [r4]
         cmp    r5, #0
         beq    prp_ret
-        movw   r0, #0x25d0
-        movt   r0, #0x1a4
+        movw   r0, #0x3a34
+        movt   r0, #0x18d
         ldr    r0, [r0]
-        ldrb   r0, [r0, #0x70]
-        cmp    r0, #5
-        movhi  r0, #1
+        cmp    r0, #0
+        beq    prp_ret
+        movw   r3, #0x40c
+        ldrh   r1, [r0, r3]
+        movw   r3, #0x40e
+        ldrh   r2, [r0, r3]
+        cmp    r1, #0
+        cmpne  r2, #0
+        beq    prp_ret
+        cmp    r1, r2
+        movlo  r3, r1
+        movlo  r1, r2
+        movlo  r2, r3
+        movw   r3, #1000
+        mul    r0, r1, r3
+        udiv   r0, r0, r2
+        movw   r3, #980
+        sub    r3, r0, r3
+        cmp    r3, #40
+        movls  r0, #3
+        bls    prp_have_ratio
+        movw   r3, #1220
+        sub    r3, r0, r3
+        cmp    r3, #60
+        movls  r0, #5
+        bls    prp_have_ratio
+        movw   r3, #1300
+        sub    r3, r0, r3
+        cmp    r3, #65
+        movls  r0, #0
+        bls    prp_have_ratio
+        movw   r3, #1460
+        sub    r3, r0, r3
+        cmp    r3, #80
+        movls  r0, #1
+        bls    prp_have_ratio
+        movw   r3, #1730
+        sub    r3, r0, r3
+        cmp    r3, #90
+        movls  r0, #2
+        bls    prp_have_ratio
+        movw   r3, #2600
+        sub    r3, r0, r3
+        cmp    r3, #220
+        movls  r0, #4
+        bhi    prp_ret
+      prp_have_ratio:
         movw   r1, #{pb_ratio_str_va & 0xFFFF}
         movt   r1, #{pb_ratio_str_va >> 16}
         add    r1, r1, r0, lsl #3
@@ -618,6 +774,9 @@ def apply_r7_overlay(
         cmp    r0, #0
         addne  r3, r3, #1
         bne    prp_olen
+        add    r5, r2, r3
+        cmp    r5, #50
+        bhs    prp_ret
       prp_shift:
         ldrb   r0, [r4, r3]
         add    r5, r3, r2
@@ -639,12 +798,60 @@ def apply_r7_overlay(
         pop    {{r4, r5, r6, fp, pc}}
     """, pb_res_prefix_va)
     buf.extend(pb_res_prefix_code)
+    buf.extend(bytes((-len(buf)) % 8))
+
+    # 1i2. Playback info-bar WxH visibility guard (SLOT_A; called from the 4 info-bar builders
+    #      0x03aec4e4/0x03af2160/0x03af7674/0x03afd374 via a 4-byte IMG6 trampoline).
+    #      Preserves the stock still-photo & UI-mode checks from 0x03a919d0..0x03a91a3c while
+    #      dropping the >16:9 wide-only filter; 0x03a919d0 itself and the touch-bar Play-button
+    #      callers (0x03c63394/0x03c65af0) stay stock.
+    pb_show_res_va = SLOT_A_BASE + len(buf)
+    pb_show_res_code = asm(f"""
+      pb_show_res:
+        movw   r1, #0x3a34
+        movt   r1, #0x18d
+        ldr    r1, [r1]
+        cmp    r1, #0
+        beq    psr_zero
+        ldrb   r3, [r1]
+        cmp    r3, #4
+        cmpne  r3, #1
+        beq    psr_zero
+        movw   r2, #0x08b8
+        movt   r2, #0x018d
+        ldr    r2, [r2]
+        cmp    r2, #0
+        beq    psr_chk_type
+        add    r2, r2, #0x9000
+        ldrb   r2, [r2, #0x13b]
+        cmp    r2, #0x29
+        beq    psr_zero
+      psr_chk_type:
+        movw   r2, #0x5f4
+        ldrh   r2, [r1, r2]
+        cmp    r2, #0x16
+        bne    psr_zero
+        movw   r2, #0x40c
+        ldrh   r3, [r1, r2]
+        cmp    r3, #0
+        beq    psr_zero
+        movw   r2, #0x40e
+        ldrh   r2, [r1, r2]
+        cmp    r2, #0
+        beq    psr_zero
+        mov    r0, #1
+        bx     lr
+      psr_zero:
+        mov    r0, #0
+        bx     lr
+    """, pb_show_res_va)
+    buf.extend(pb_show_res_code)
     buf.extend(bytes((-len(buf)) % 64))
     assert SLOT_A_BASE + len(buf) <= r7.SLOT_A_STATIC_CEIL, hex(SLOT_A_BASE + len(buf))
     assert len(buf) <= r7.SLOT_A_MAX
     syms["pb_ratio_str"] = pb_ratio_str_va
-    syms["pb_ratio_prefix"] = pb_ratio_prefix_va
     syms["pb_res_prefix"] = pb_res_prefix_va
+    syms["pb_show_res"] = pb_show_res_va
     syms["ctx_film"] = ctx_film_va
 
     # 0. Embed SD /LUTS/*.cube loader in verified zero-filled IMG7 .text cave [0x03dd_81f0, 0x03dd_8f80)
@@ -1082,8 +1289,11 @@ def apply_r7_overlay(
     hook5(sd.SEND_EVENT_VA, set_event_va, "hook_send_event", "push {r4, r5, r6, r7, fp, lr}")
 
     # 5b. Hook the stock custom-setting library copy routine (0x0113D9B4: src_lib=r0, dst_lib=r1)
-    #     so C1..C7 carry their custom LUT slot selection in the record-block shadow.
+    #     plus bank-switch (0x01FA7938) and boot-restore (0x01F9C6A0) sites so C1..C7 carry their
+    #     custom LUT slot selection across save/apply/copy/reset/switch/reboot.
     hook5(0x0113D9B4, rec_sync_va, "hook_rec_sync", "push {r4, r5, r6, r7, r8, sb, sl, fp, lr}")
+    hook6(0x01FA7938, lib_switch_sync_va, "hook_lib_switch_sync", "mov r1, #0", link=True)
+    hook6(0x01F9C6A0, boot_lib_sync_va, "hook_boot_lib_sync", "strb r0, [r3, #0x800]", link=True)
 
     # 5c. Aspect 0/4/5: runtime normalizers pass 0..5 through (was 1/2/3 only) and the two
     #     flash-image writers clamp the staged copies to 2 (16:9); see 1g.  The old RAM-shadow
@@ -1341,38 +1551,29 @@ def apply_r7_overlay(
     #       27..36 -> class 6 (SD LUT)     with ID_OFF 3..12
     hook6(0x01FF_FDCC, ctx_film_va, "hook_ctx_film", "str fp,[sp,#-4]!")
 
-    # 7b2. Playback INFO resolution prefix trampolines (4 B each in the IMG6 gap freed by moving
-    #      ctx_film to SLOT_A): IMG7 cannot branch to SLOT_A directly (>32 MB), so route through
-    #      IMG6.
-    ratio_tramp = stub6("pb_ratio_tramp", f"b {pb_ratio_prefix_va:#x}")
-    syms["pb_ratio_tramp"] = ratio_tramp
+    # 7b2. Playback INFO trampolines (4 B each in IMG6_a): IMG7 cannot branch to SLOT_A directly
+    #      (>32 MB), so route through IMG6.
     res_tramp = stub6("pb_res_tramp", f"b {pb_res_prefix_va:#x}")
     syms["pb_res_tramp"] = res_tramp
+    show_res_tramp = stub6("pb_show_res_tramp", f"b {pb_show_res_va:#x}")
+    syms["pb_show_res_tramp"] = show_res_tramp
     pb7 = bytearray(patched[7])
-    pb_off = 0x03AAB260 - B7
-    assert bytes(pb7[pb_off : pb_off + 4]) == asm("mov r5, r1", 0x03AAB260)
-    pb7[pb_off : pb_off + 4] = asm(f"b {ratio_tramp:#x}", 0x03AAB260)
     res_off = 0x03A91904 - B7
     assert bytes(pb7[res_off : res_off + 4]) == asm("movw r0, #0xec50", 0x03A91904)
     pb7[res_off : res_off + 4] = asm(f"b {res_tramp:#x}", 0x03A91904)
-    # 1i: force the WxH info line in the four playback-info-bar builders only.  Stock
-    # 0x03a919d0 returns 1 only for images wider than 16:9, so 3:2/16:9/1:1/4:3/5:4 never
-    # showed the line.  Do NOT patch 0x03a919d0 itself: the two other callers (0x03c63394 /
-    # 0x03c65af0, playback touch-button bar) use the same flag to add the extra "Play" button
-    # (regression in the first r19 attempt).  Patch each of the four info-bar call sites
-    # (bl 0x03a919d0 -> mov r0, #1) instead; 0x03a919d0 and its touch-bar callers stay stock.
-    pb_show_res_sites = []
+    # 1i2: force the WxH info line in the four playback-info-bar builders only, keeping the
+    # stock still-photo & UI-mode guards from 0x03a919d0..0x03a91a3c.  Do NOT patch 0x03a919d0
+    # itself: the two other callers (0x03c63394 / 0x03c65af0, playback touch-button bar) use the
+    # same flag to gate the extra "Play" button.
     for site in (0x03AEC4E4, 0x03AF2160, 0x03AF7674, 0x03AFD374):
         off = site - B7
         assert bytes(pb7[off : off + 4]) == asm(f"bl {0x03A919D0:#x}", site), hex(site)
-        pb7[off : off + 4] = asm("mov r0, #1", site)
-        pb_show_res_sites.append(site)
+        pb7[off : off + 4] = asm(f"bl {show_res_tramp:#x}", site)
     # touch-button bar call sites must remain stock (Play button gating)
     for site in (0x03C63394, 0x03C65AF0):
         off = site - B7
         assert bytes(pb7[off : off + 4]) == asm(f"bl {0x03A919D0:#x}", site), hex(site)
     patched[7] = bytes(pb7)
-    syms["hook_pb_ratio_prefix"] = 0x03AAB260
     syms["hook_pb_res_prefix"] = 0x03A91904
     syms["hook_pb_show_res"] = 0x03AEC4E4
 
@@ -2042,7 +2243,7 @@ def apply_r7_overlay(
     #     12-byte IMG6_b veneer is no longer needed and its space stays free).
     syms["exif_film_hook"] = exif_film_va
     hook6(0x02167FF8, exif_film_va, "hook_exif_filmmode", "mov r0, #0x500")
-    # Film Simulation Bracket frames carry the raw custom film key 25..36 in ctx[0x5c4]; hook the
+    # Film Simulation Bracket frames carry the custom film index 27..38 in ctx[0x5c4]; hook the
     # getter entry to report the same custom EXIF FilmMode codes as the single-shot slot path.
     hook6(0x02167EBC, exif_film_bracket_va, "hook_exif_filmmode_bracket", "push {r4, r5, fp, lr}")
     syms["exif_film_bracket_hook"] = exif_film_bracket_va

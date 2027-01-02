@@ -907,9 +907,22 @@ def build_r7_ram_base(raw_stock: bytes, root: Path) -> tuple[dict[int, bytes], d
         sub     r2, r3, r2
         cmp     r2, #{PB_BADGE_STOCK_COUNT - 1:#x}
         bhi     gl_dir
+        movw    r1, #{PLAYBACK_STATE_VA & 0xFFFF}
+        movt    r1, #{PLAYBACK_STATE_VA >> 16}
+        ldrh    r2, [r1]
+        movw    r1, #{PLAYBACK_MODE_VAL:#x}
+        cmp     r2, r1
+        bne     gl_dir
+        movw    r1, #{IN_RAW_DEV_VA & 0xFFFF}
+        movt    r1, #{IN_RAW_DEV_VA >> 16}
+        ldr     r2, [r1]
+        cmp     r2, #0
+        bne     gl_dir
         movw    r1, #0x3a34
         movt    r1, #0x18d
         ldr     r1, [r1]
+        cmp     r1, #0
+        beq     gl_dir
         movw    r2, #0x437
         ldrsb   r2, [r1, r2]
         sub     r2, r2, #{PB_CUSTOM_INDEX_BASE}

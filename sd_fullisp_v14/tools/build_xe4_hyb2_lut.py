@@ -155,7 +155,7 @@ def main() -> None:
     extra["sd_loader"] = check_sd_start(ffinit, ffboot)
 
     report = {
-        "milestone": "X-E4 2.01 SD r10 - Fix Slot 3 FINDDATA full-path double-prefix bug & exFAT 8.3 .UB~/.C~B extension matching (keeps hardware-verified r9 X-M5 350x68 banners & 2-line ZH text)",
+        "milestone": "X-E4 2.01 SD r15+/r19 - Hardened gvff_lookup, photo-dimension playback ratio prefix + guarded WxH info bar, full C1..C7 sync, UTF-8 truncation safety, Film Sim Bracket custom films & EXIF, exFAT cross-sector fix",
         "extra_tests": extra,
         "isp_layout": layout,
         "donor_base": layout["donor_base"],
@@ -176,7 +176,9 @@ def main() -> None:
             "On-camera Cortex-A7 ARM32 SD scanner reads A:\\LUTS\\*.cube/*.cub/*.ub~/*.c~b at first menu open (max 10 runtime slots in 0x00ec0000..0x00f10000).",
             "Fixed-point Q12 trilinear resampling verified <= 2 LSB max error vs float64 custom_lut.decode (<= 1 LSB on 33^3/65^3/17^3 unit-domain).",
             "r14 multi-language descriptions verified offline in Unicorn only; real-camera language-switch check required.",
-            "Playback FilmMode decode hook: IMG7 0x0417cbbc default branch 0x0417ccdc -> 52 B stub in IMG7 cave 0x03dd8fc0 maps custom EXIF codes to virtual playback indices 16..27 (NN 0xA00->16, RA 0xB00->17, L1..L10 0x901..0x90A->18..27); stock parity 85 cases + custom 24 cases Unicorn-verified. Playback film predicate hook (0x03a903e8 via 12 B IMG7 cave veneer) reports 16..27 as stock slot 14, and the shared GVFF lookup helper (SLOT_A) redirects stock 36x36 film badges 0xff0003a9..0xff0003ba to our matching 36x36 OSD badges 0xff000ef2+k (NN/RA/L1..L10) while a custom index is active, so playback shows the custom badge/name.",
+            "Playback FilmMode decode hook: IMG7 0x0417cbbc default branch 0x0417ccdc -> 52 B stub in IMG7 cave 0x03dd8fc0 maps custom EXIF codes to virtual playback indices 16..27 (NN 0xA00->16, RA 0xB00->17, L1..L10 0x901..0x90A->18..27); stock parity 85 cases + custom 24 cases Unicorn-verified. Playback film predicate hook (0x03a903e8 via 12 B IMG7 cave veneer) reports 16..27 as stock slot 14, and the shared GVFF lookup helper (SLOT_A) redirects stock 36x36 film badges 0xff0003a9..0xff0003ba to our matching 36x36 OSD badges 0xff000ef2+k (NN/RA/L1..L10) only while in Playback mode (u16 [0x01aeea58]==0x02e9), outside RAW Conversion (IN_RAW_DEV_VA==0), and with non-NULL [0x018d3a34].",
+            "Playback INFO bar: removed dead 0x03aab260 pb_ratio_prefix hook (overwritten by strcpy in 0x03aab38c). Four info-bar call sites (0x03aec4e4/0x03af2160/0x03af7674/0x03afd374) call SLOT_A pb_show_res via IMG6 trampoline (preserves still-photo & UI-mode guards while dropping >16:9 filter; 0x03a919d0 and touch-bar callers stay stock). Epilogue 0x03a91904 jumps via IMG6 trampoline to SLOT_A pb_res_prefix, deriving aspect ratio from [[0x018d3a34]+0x40c/+0x40e] (portrait/landscape safe, overflow-guarded at 50 B).",
+            "C1..C7 sync: 0x0113d9b4 hook handles sentinel 8 and reset opcodes (r0==r1, mode in 0x25/0x52/0x5e/0x5f), iset_event updates only the changed mode byte in EDIT_MODE?CUR_LIB:ACT_STILL/ACT_MOVIE, IMG6 0x01fa7938 restores/clears active slot on bank switch, and IMG6 0x01f9c6a0 restores C1..C7 slots at boot.",
             "exFAT fix: Slot 3 PrFILE2 count=2 read-only directory readers (0x00e389d0 & 0x00e3af48) use 2-sector contiguous scratch buffer (use_scratch=1) so cross-sector directory entries are never dropped; 0x00e35c90 preserves 3-char ASCII [0-9A-Za-z_-] prefix + '~' + 4 hex hash digits for numbered 01_..10_ .cube files; sd_cube_loader filters leading-dot basenames on full A:\\LUTS\\... paths (._* AppleDouble / .ub~ / .DS_Store).",
         ],
         "xe4_stock_sha256": sdb.sha256_hex(raw_stock),

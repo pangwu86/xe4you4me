@@ -166,10 +166,16 @@ def load_source(path: Path, source_type: str) -> tuple[np.ndarray, dict]:
 # LUT evaluation and 16^3 fitting
 # ---------------------------------------------------------------------------
 def _trilinear(cube: np.ndarray, lo, hi, pts: np.ndarray) -> np.ndarray:
-    """Evaluate a .cube grid at unit-square points pts[..., 3] ordered (b,g,r)."""
+    """Evaluate a .cube grid at unit-square points pts[..., 3] ordered (b,g,r).
+
+    .cube DOMAIN_MIN/DOMAIN_MAX are specified in (R,G,B) order, so reverse them
+    to match pts' (B,G,R) axis ordering.
+    """
     n = cube.shape[0]
     pts = np.asarray(pts, dtype=np.float64)
-    u = (pts - np.asarray(lo)) / (np.asarray(hi) - np.asarray(lo))
+    lo_bgr = np.asarray(lo, dtype=np.float64)[::-1]
+    hi_bgr = np.asarray(hi, dtype=np.float64)[::-1]
+    u = (pts - lo_bgr) / (hi_bgr - lo_bgr)
     u = np.clip(u, 0.0, 1.0)
     f = u * (n - 1)
     i0 = np.minimum(np.floor(f).astype(np.int64), n - 2)
@@ -233,9 +239,15 @@ def _solve_fit(cube: np.ndarray, meta: dict, kkt: np.ndarray | None = None) -> n
     # Target values at anchors (in unit input coordinates).
     coords = np.array([[b / 15.0, g / 15.0, r / 15.0] for b, g, r in ANCHORS])
     anchor_vals = evaluate_cube(cube, coords, meta)  # (22,3)
+    lo = list(meta["domain_min"]) if meta else [0.0, 0.0, 0.0]
+    hi = list(meta["domain_max"]) if meta else [1.0, 1.0, 1.0]
+    if lo != [0.0, 0.0, 0.0] or hi != [1.0, 1.0, 1.0]:
+        src_grid = evaluate_cube(cube, validation_points(n), meta).reshape(n, n, n, 3)
+    else:
+        src_grid = cube
     rhs = np.zeros((kkt.shape[0], 3), dtype=np.float64)
     for ch in range(3):
-        t = np.einsum("ip,pqr->iqr", basis, cube[..., ch], optimize=True)
+        t = np.einsum("ip,pqr->iqr", basis, src_grid[..., ch], optimize=True)
         t = np.einsum("jq,iqr->ijr", basis, t, optimize=True)
         t = np.einsum("kr,ijr->ijk", basis, t, optimize=True)
         rhs[:TARGET_NODES, ch] = 2.0 * t.reshape(-1)
@@ -339,7 +351,7 @@ def ciede2000(lab1: np.ndarray, lab2: np.ndarray) -> np.ndarray:
     sh = 1.0 + 0.015 * cbarp * tt
     rt = -np.sin(np.radians(2 * dtheta)) * rc
     return np.sqrt(
-        (dl / sl) ** 2 + (dc / sc) ** 2 + (dh_big / sh) ** 2 + rt * (dc / sc) * (dh_big / sh)
+        np.maximum(0.0, (dl / sl) ** 2 + (dc / sc) ** 2 + (dh_big / sh) ** 2 + rt * (dc / sc) * (dh_big / sh))
     )
 
 
@@ -382,15 +394,11 @@ def build_from_manifest(manifest_path: Path, out_dir: Path, report_path: Path | 
     if len(entries) > 10:
         raise CubeError(f"manifest has {len(entries)} entries; camera supports at most 10")
     # Build all 16^3 targets first, then validate outputs.
-    g = np.linspace(0.0, 1.0, TARGET_SIZE)
-    bb, gg, rr = np.meshgrid(g, g, g, indexing="ij")
-    node_pts = np.stack([bb, gg, rr], axis=-1).reshape(-1, 3)
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     for old in out_dir.glob("*.cube"):
         old.unlink()
 
-    basis = _hat_basis(TARGET_SIZE, TARGET_SIZE)
     # basis for source size depends on n; cache KKT per source size
     kkt_cache: dict[int, np.ndarray] = {}
     report = {"manifest": str(manifest_path), "entries": []}

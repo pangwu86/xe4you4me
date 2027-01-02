@@ -69,7 +69,8 @@ rm -f "$SD_PATH/.DS_Store" "$SD_PATH"/._* 2>/dev/null || true
 #    必须先将有效 .cube/.cub 提取到临时目录 -> 彻底删除整个 LUTS 目录释放旧簇 -> 重新建空目录从第 0 项连续写入。
 if [[ -d "$SD_PATH/LUTS" ]]; then
   TMP_DIR="$(mktemp -d /tmp/xe4_luts_clean.XXXXXX)"
-  trap 'rm -rf "$TMP_DIR"' EXIT
+  CLEAN_OK=0
+  trap 'if [[ $CLEAN_OK -eq 1 ]]; then rm -rf "$TMP_DIR"; else echo "[警告] 清理未完成，原 LUT 备份保留在: $TMP_DIR" >&2; fi' EXIT
 
   shopt -s nullglob nocaseglob
   lut_files=()
@@ -96,15 +97,14 @@ if [[ -d "$SD_PATH/LUTS" ]]; then
   mkdir "$SD_PATH/LUTS"
 
   idx=0
-  for clean_f in "$TMP_DIR"/*; do
-    [[ -f "$clean_f" ]] || continue
+  while IFS= read -r -d '' clean_f; do
     idx=$((idx + 1))
     bn="$(basename "$clean_f")"
     len=${#bn}
     COPYFILE_DISABLE=1 cp -X "$clean_f" "$SD_PATH/LUTS/$bn"
 
-    # 读取 TITLE 用于预览显示
-    title="$(LC_ALL=C grep -m1 -i '^TITLE' "$clean_f" | sed -E 's/^TITLE[[:space:]]+"?([^"]*)"?.*/\1/' | tr -d '\r' || true)"
+    # 读取 TITLE 用于预览显示（兼容 UTF-8 BOM、CRLF 与大小写）
+    title="$(LC_ALL=C sed -e $'1s/^\xef\xbb\xbf//' -e 's/\r$//' "$clean_f" | LC_ALL=C grep -m1 -iE '^TITLE[[:space:]]' | LC_ALL=C sed -E -e 's/^[Tt][Ii][Tt][Ll][Ee][[:space:]]+//' -e 's/^"([^"]*)".*$/\1/' || true)"
     [[ -z "$title" ]] && title="${bn%.*}"
 
     align_note="OK (4项=128B, 512B扇区整除)"
@@ -118,10 +118,11 @@ if [[ -d "$SD_PATH/LUTS" ]]; then
     else
       printf "  [超出10槽] %-24s (机内最多加载前 10 个)\n" "$bn"
     fi
-  done
+  done < <(find "$TMP_DIR" -maxdepth 1 -type f -print0 | LC_ALL=C sort -z)
 
   dot_clean -m "$SD_PATH/LUTS" 2>/dev/null || true
   rm -f "$SD_PATH/LUTS/.DS_Store" "$SD_PATH/LUTS"/._* "$SD_PATH/._LUTS" 2>/dev/null || true
+  CLEAN_OK=1
 else
   echo "[提示] $SD_PATH 下未找到 LUTS 目录，仅清理了根目录隐藏文件。"
 fi
